@@ -1,11 +1,83 @@
-﻿# Start an invisible audit transcript for security logging
-try { Start-Transcript -Path "$env:TEMP\APKInstaller-Audit.log" -Append -ErrorAction SilentlyContinue } catch { Write-Debug $_ }
+﻿# Start an invisible audit transcript for security logging (rotated once it grows past 10 MB)
+$script:auditTranscriptPath = Join-Path $env:TEMP "APKInstaller-Audit.log"
+try {
+    if ((Test-Path $script:auditTranscriptPath) -and ((Get-Item $script:auditTranscriptPath).Length -gt 10MB)) {
+        Move-Item -Path $script:auditTranscriptPath -Destination "$script:auditTranscriptPath.bak" -Force -ErrorAction SilentlyContinue
+    }
+    Start-Transcript -Path $script:auditTranscriptPath -Append -ErrorAction SilentlyContinue
+} catch { Write-Debug $_ }
+
+# Stop the audit transcript exactly once; safe to call on every exit path
+function Stop-AuditTranscript {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param()
+
+    if ($PSCmdlet.ShouldProcess("PowerShell transcript", "Stop")) {
+        try { Stop-Transcript -ErrorAction SilentlyContinue } catch { Write-Debug $_ }
+    }
+}
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 # Required for fast native ZIP extraction and archive validation
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+# Extract a ZIP archive defensively: entry-count / uncompressed-size caps (zip-bomb guard)
+# plus a path-traversal (zip-slip) check on every entry before anything touches disk.
+function Expand-SafeArchive {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$ArchivePath,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$DestinationPath,
+
+        [int]$MaxEntries = 10000,
+
+        [long]$MaxUncompressedSizeMB = 3500
+    )
+
+    $zip = $null
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+        if ($zip.Entries.Count -gt $MaxEntries) {
+            throw "Archive contains too many entries ($($zip.Entries.Count)); limit is $MaxEntries."
+        }
+
+        [long]$totalSize = 0
+        foreach ($entry in $zip.Entries) { $totalSize += $entry.Length }
+        if ($totalSize -gt ($MaxUncompressedSizeMB * 1MB)) {
+            throw "Archive uncompressed size ($([math]::Round($totalSize / 1MB, 2)) MB) exceeds limit of $MaxUncompressedSizeMB MB."
+        }
+
+        $destinationFull = [System.IO.Path]::GetFullPath($DestinationPath)
+        $destinationPrefix = $destinationFull.TrimEnd('\', '/') + '\'
+        New-Item -ItemType Directory -Path $destinationFull -Force | Out-Null
+
+        foreach ($entry in $zip.Entries) {
+            $entryPath = [System.IO.Path]::GetFullPath((Join-Path $destinationFull $entry.FullName))
+            if ($entryPath -ne $destinationFull -and -not $entryPath.StartsWith($destinationPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Archive entry '$($entry.FullName)' would be extracted outside the destination folder (path traversal blocked)."
+            }
+
+            if ([string]::IsNullOrEmpty($entry.Name)) {
+                New-Item -ItemType Directory -Path $entryPath -Force | Out-Null
+            } else {
+                $parentDir = [System.IO.Path]::GetDirectoryName($entryPath)
+                if (-not (Test-Path $parentDir)) { New-Item -ItemType Directory -Path $parentDir -Force | Out-Null }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $entryPath, $false)
+            }
+        }
+
+        return $totalSize
+    } finally {
+        if ($null -ne $zip) { $zip.Dispose() }
+    }
+}
 
 # Verify ADB presence. Prompt the user for an automated download if it's missing.
 $adbExists = Get-Command "adb.exe" -ErrorAction SilentlyContinue
@@ -29,6 +101,8 @@ if (-not $adbExists) {
         $dlForm.Show()
         [System.Windows.Forms.Application]::DoEvents()
 
+        $quarantineDir = $null
+        $zipPath = $null
         try {
             $installDir = Join-Path $env:LOCALAPPDATA "Android"
             $platformToolsDir = Join-Path $installDir "platform-tools"
@@ -43,23 +117,14 @@ if (-not $adbExists) {
 
             Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
 
-            # Pre-extraction structural check to filter out abnormally huge archives
-            $dlZipObj = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
-            try {
-                if ($dlZipObj.Entries.Count -gt 5000) { throw "Security Exception: Archive contains too many files." }
-                $dlTotalSize = 0
-                foreach ($entry in $dlZipObj.Entries) { $dlTotalSize += $entry.Length }
-                if (([math]::Round($dlTotalSize / 1MB, 2)) -gt 200) { throw "Security Exception: Archive is suspiciously large (>200MB)." }
-            } finally {
-                if ($null -ne $dlZipObj) { $dlZipObj.Dispose() }
-            }
-
-            # Extract the package to a temporary quarantine directory first
+            # Extract the package to a temporary quarantine directory first.
+            # Expand-SafeArchive enforces the entry-count (5000) and size (200 MB) caps
+            # and blocks path-traversal entries before anything is written to disk.
             $quarantineDir = Join-Path $env:TEMP "adb_quarantine_$([Guid]::NewGuid().ToString('N').Substring(0,8))"
             if (Test-Path $quarantineDir) { Remove-Item $quarantineDir -Recurse -Force -ErrorAction SilentlyContinue }
             New-Item -ItemType Directory -Path $quarantineDir -Force | Out-Null
 
-            [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $quarantineDir)
+            $null = Expand-SafeArchive -ArchivePath $zipPath -DestinationPath $quarantineDir -MaxEntries 5000 -MaxUncompressedSizeMB 200
 
             # Authenticode Digital Signature Validation
             $extractedAdb = Join-Path $quarantineDir "platform-tools\adb.exe"
@@ -83,10 +148,23 @@ if (-not $adbExists) {
                 $originalEnvPath = $env:PATH
 
                 try {
-                    if ($originalUserPath -notmatch [regex]::Escape($platformToolsDir)) {
-                        $newPath = $originalUserPath + ";$platformToolsDir"
+                    if ([string]::IsNullOrWhiteSpace($originalUserPath)) {
+                        $newPath = $platformToolsDir
+                    } elseif ($originalUserPath -notmatch [regex]::Escape($platformToolsDir)) {
+                        $newPath = $originalUserPath.TrimEnd(';') + ";$platformToolsDir"
+                    } else {
+                        $newPath = $originalUserPath
+                    }
+                    if ($newPath -ne $originalUserPath) {
                         [Environment]::SetEnvironmentVariable("PATH", $newPath, "User")
-                        $env:PATH += ";$platformToolsDir"
+                    }
+
+                    # Always fix the current process PATH too: it can be stale even
+                    # when the persisted User PATH already contains the folder.
+                    if ([string]::IsNullOrEmpty($env:PATH)) {
+                        $env:PATH = $platformToolsDir
+                    } elseif ($env:PATH -notmatch [regex]::Escape($platformToolsDir)) {
+                        $env:PATH = $env:PATH.TrimEnd(';') + ";$platformToolsDir"
                     }
                 } catch {
                     # Execute a graceful rollback if the PATH injection fails
@@ -103,12 +181,22 @@ if (-not $adbExists) {
             $dlForm.Dispose()
             [void][System.Windows.Forms.MessageBox]::Show("Android Platform Tools successfully installed and securely validated! The application will now start.", "Installation Success", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         } catch {
-            $dlForm.Close()
-            $dlForm.Dispose()
+            if (-not [string]::IsNullOrEmpty($quarantineDir) -and (Test-Path $quarantineDir)) {
+                Remove-Item $quarantineDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if (-not [string]::IsNullOrEmpty($zipPath) -and (Test-Path $zipPath)) {
+                Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+            }
+            try {
+                $dlForm.Close()
+                $dlForm.Dispose()
+            } catch { Write-Debug $_ }
             [void][System.Windows.Forms.MessageBox]::Show("Failed to download or install ADB: $($_.Exception.Message)`n`nPlease try again or install it manually.", "Security / Download Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            Stop-AuditTranscript
             exit
         }
     } else {
+        Stop-AuditTranscript
         exit
     }
 }
@@ -262,14 +350,13 @@ $script:logStream = $null
 $script:logReader = $null
 $script:logTimer = $null
 $script:searchDebounceTimer = $null
+$script:logcatTargetDevice = $null
 
-# Ensure proper memory clearance and kill orphaned ADB sub-processes
+# Ensure proper memory clearance and kill orphaned ADB sub-processes.
+# NOTE: the search debounce timer is intentionally NOT touched here; it belongs to
+# the viewer lifetime and is disposed only when the viewer form closes. Disposing
+# it here (as this function is also called on Start/Stop) silently killed search.
 function Invoke-LogcatCleanup {
-    if ($null -ne $script:searchDebounceTimer) {
-        $script:searchDebounceTimer.Stop()
-        $script:searchDebounceTimer.Dispose()
-        $script:searchDebounceTimer = $null
-    }
     if ($null -ne $script:logTimer) {
         $script:logTimer.Stop()
         $script:logTimer.Dispose()
@@ -283,8 +370,10 @@ function Invoke-LogcatCleanup {
         try { $script:logStream.Dispose() } catch { Write-Debug $_ }
         $script:logStream = $null
     }
-    if ($null -ne $script:logcatProcess -and -not $script:logcatProcess.HasExited) {
-        Start-Process "taskkill.exe" -ArgumentList "/F /T /PID $($script:logcatProcess.Id)" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+    if ($null -ne $script:logcatProcess) {
+        if (-not $script:logcatProcess.HasExited) {
+            Start-Process "taskkill.exe" -ArgumentList "/F /T /PID $($script:logcatProcess.Id)" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+        }
         try { $script:logcatProcess.Dispose() } catch { Write-Debug $_ }
         $script:logcatProcess = $null
     }
@@ -293,6 +382,7 @@ function Invoke-LogcatCleanup {
         if (Test-Path $script:logFile -ErrorAction SilentlyContinue) {
             Remove-Item $script:logFile -Force -ErrorAction SilentlyContinue
         }
+        $script:logFile = ""
     }
 }
 
@@ -326,59 +416,411 @@ $menuUsb.Checked = $true
 $menuWifi = New-Object System.Windows.Forms.ToolStripMenuItem("Wireless (Local Wi-Fi)")
 $menuWifi.Checked = $false
 
-# Bulletproof execution wrapper. Runs ADB commands purely by dropping temp batch scripts
-# to avoid PowerShell pipeline command injection bugs caused by spaces or weird characters.
-function Invoke-AdbCommand($arguments) {
-    $tempGuid = [Guid]::NewGuid().ToString("N")
-    $tmpBat = Join-Path ([System.IO.Path]::GetTempPath()) "adb_cmd_$tempGuid.bat"
-    $tmpOut = Join-Path ([System.IO.Path]::GetTempPath()) "adb_out_$tempGuid.txt"
-    $tmpErr = Join-Path ([System.IO.Path]::GetTempPath()) "adb_err_$tempGuid.txt"
+# =======================================================================================
+# ADB execution core
+# Runs adb.exe directly (no cmd.exe batch file). The previous .bat + ASCII temp-file
+# approach allowed shell-command injection through user input (Wi-Fi IP, pairing code,
+# custom installer source, package names), corrupted non-ASCII paths, and discarded
+# the process exit code. Argument quoting at every call site is preserved unchanged.
+# =======================================================================================
+function Invoke-AdbCommandEx {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true, Position = 0)]
+        [ValidateNotNullOrEmpty()]
+        [string]$ArgumentString,
 
-    $resultOut = ""
-    $resultErr = ""
-    $proc = $null
+        [int]$TimeoutSeconds = 0
+    )
+
+    $adbPath = (Get-Command -Name "adb.exe" -ErrorAction Stop).Source
+
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $adbPath
+    $startInfo.Arguments = $ArgumentString
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $startInfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+
+    $stdout = ""
+    $stderr = ""
+    $exitCode = -1
+    $timedOut = $false
 
     try {
-        $batContent = "adb.exe $arguments > `"$tmpOut`" 2> `"$tmpErr`""
-        Set-Content -Path $tmpBat -Value $batContent -Encoding Ascii
+        [void]$process.Start()
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
 
-        $proc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$tmpBat`"" -WindowStyle Hidden -PassThru -ErrorAction Stop
-
-        if ($null -ne $proc) {
-            while (-not $proc.HasExited) {
-                # Force the GUI to remain highly responsive during heavy background operations
-                [System.Windows.Forms.Application]::DoEvents()
-                Start-Sleep -Milliseconds 50
+        $startedAt = [DateTime]::UtcNow
+        while (-not $process.HasExited) {
+            if ($TimeoutSeconds -gt 0 -and (([DateTime]::UtcNow - $startedAt).TotalSeconds -ge $TimeoutSeconds)) {
+                $timedOut = $true
+                try { $process.Kill() } catch { Write-Debug $_ }
+                break
             }
-        } else {
-            Start-Sleep -Seconds 1
+            # Force the GUI to remain highly responsive during heavy background operations
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 50
         }
+        try { $process.WaitForExit() } catch { Write-Debug $_ }
 
-        if (Test-Path $tmpOut) { $resultOut = [string](Get-Content $tmpOut -Raw -ErrorAction SilentlyContinue) }
-        if (Test-Path $tmpErr) { $resultErr = [string](Get-Content $tmpErr -Raw -ErrorAction SilentlyContinue) }
-    }
-    catch {
-        Write-Debug "ADB Process execution failed."
-    }
-    finally {
-        if ($null -ne $proc) {
-            try {
-                if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
-                $proc.Dispose()
-            } catch { Write-Debug $_ }
+        $exitCode = $process.ExitCode
+        if ($null -ne $stdoutTask) { $stdout = $stdoutTask.Result }
+        if ($null -ne $stderrTask) { $stderr = $stderrTask.Result }
+        if ($timedOut) {
+            $timeoutNote = "ADB command timed out after $TimeoutSeconds second(s): $ArgumentString"
+            $stderr = if ([string]::IsNullOrWhiteSpace($stderr)) { $timeoutNote } else { $stderr.Trim() + "`r`n" + $timeoutNote }
         }
-        if (Test-Path $tmpBat) { Remove-Item $tmpBat -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $tmpOut) { Remove-Item $tmpOut -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $tmpErr) { Remove-Item $tmpErr -Force -ErrorAction SilentlyContinue }
+    } finally {
+        $process.Dispose()
     }
 
-    $result = @($resultOut, $resultErr).Where({ -not [string]::IsNullOrWhiteSpace($_) }) -join "`r`n"
-    return $result.Trim()
+    $mergedOutput = @($stdout, $stderr).Where({ -not [string]::IsNullOrWhiteSpace($_) }) -join "`r`n"
+    return [PSCustomObject]@{
+        Output         = $mergedOutput.Trim()
+        StandardOutput = $stdout
+        StandardError  = $stderr
+        ExitCode       = $exitCode
+        TimedOut       = $timedOut
+    }
+}
+
+# Compatibility wrapper: existing call sites expect the merged output string only.
+function Invoke-AdbCommand {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true, Position = 0)]
+        [ValidateNotNullOrEmpty()]
+        [string]$ArgumentString,
+
+        [int]$TimeoutSeconds = 0
+    )
+
+    try {
+        return (Invoke-AdbCommandEx -ArgumentString $ArgumentString -TimeoutSeconds $TimeoutSeconds).Output
+    } catch {
+        Write-Debug "ADB Process execution failed: $_"
+        return ""
+    }
+}
+
+# Stop the ADB server unless a Logcat capture is actively using it.
+function Stop-AdbServer {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param()
+
+    if ($null -ne $script:logcatProcess -and -not $script:logcatProcess.HasExited) { return }
+    if (-not $PSCmdlet.ShouldProcess("adb.exe", "kill-server")) { return }
+    try {
+        Start-Process -FilePath "adb.exe" -ArgumentList "kill-server" -WindowStyle Hidden -Wait -ErrorAction Stop | Out-Null
+        try { $script:logcatProcess.Dispose() } catch { Write-Debug $_ }
+        $script:logcatProcess = $null
+    } catch { Write-Debug $_ }
+}
+
+# Sleep without freezing the UI (used by the mDNS discovery waits).
+function Invoke-UiDelay {
+    [CmdletBinding()]
+    param([int]$Milliseconds = 5000)
+
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($stopwatch.ElapsedMilliseconds -lt $Milliseconds) {
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 50
+    }
+}
+
+# Android package names only: letters, digits, dot, underscore, hyphen (no shell syntax).
+function Test-PackageName {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$Name
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    return ($Name.Trim() -match '^[a-zA-Z0-9\._\-]+$')
+}
+
+# adb / pm install success is reported in-band ("Success" line); exit code alone is
+# unreliable for `adb shell pm install`, so both signals are combined here.
+function Test-InstallSuccess {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$Output,
+
+        [int]$ExitCode = -1
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Output)) { return $false }
+    if ($Output -match '(?im)Failure\s*\[|INSTALL_FAILED|INSTALL_PARSE_FAILED|^\s*Error\s*[:\[]|error:\s*closed|failed to install') { return $false }
+    if ($Output -match '(?m)^Success\b') { return $true }
+    return ($ExitCode -eq 0)
+}
+
+# =======================================================================================
+# Bundle (.apks / .xapk / .apkm) inspection helpers
+# Base APK naming varies by producer and must NOT be assumed to be literally
+# "base.apk": bundletool uses base.apk, APKMirror uses base.apk, but LSPatch-style
+# bundles (e.g. base-487-lspatched.apk + config.*-487-lspatched.apk) use a suffixed
+# base name. Matching only "base.apk" rejects those bundles outright.
+# =======================================================================================
+$script:BundleBaseApkPattern = '(?i)^base(?:[._-].*)?\.apk$'
+$script:BundleSplitApkPattern = '(?i)^(config\.|split_config[._-]|split[._-])'
+$script:BundleAbiPattern = '(?i)(?:^|[._-])(arm64_v8a|armeabi_v7a|armeabi|x86_64|x86|mips64|mips)(?=[._-]|$)'
+$script:BundleDensityPattern = '(?i)(?:^|[._-])(xxxhdpi|xxhdpi|xhdpi|tvdpi|hdpi|mdpi|ldpi|anydpi)(?=[._-]|$)'
+
+# Pick the base APK of a bundle: exact "base.apk" wins, then the shallowest
+# "base<separator>..." name (e.g. base-487-lspatched.apk), then alphabetical.
+function Resolve-BundleBaseApk {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [System.IO.FileInfo[]]$ApkFiles
+    )
+
+    $candidates = @($ApkFiles | Where-Object { $null -ne $_ -and $_.Name -match $script:BundleBaseApkPattern })
+    if ($candidates.Count -eq 0) { return $null }
+
+    $sorted = @($candidates | Sort-Object -Property @(
+        @{ Expression = { if ($_.Name -eq 'base.apk') { 0 } else { 1 } } },
+        @{ Expression = { [System.IO.Path]::GetDirectoryName($_.FullName).Length } },
+        'Name'
+    ))
+    return $sorted[0]
+}
+
+# Recursively collect every .apk under a bundle folder, base APK first, then by name.
+function Find-BundleApkFile {
+    [CmdletBinding()]
+    [OutputType([System.IO.FileInfo[]])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Path
+    )
+
+    if (-not (Test-Path $Path)) { return [System.IO.FileInfo[]]@() }
+
+    $files = @(Get-ChildItem -Path $Path -Filter '*.apk' -File -Recurse -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) { return [System.IO.FileInfo[]]@() }
+
+    $baseApk = Resolve-BundleBaseApk -ApkFiles $files
+    $ordered = @()
+    if ($null -ne $baseApk) { $ordered += $baseApk }
+    $ordered += @($files | Where-Object { $null -eq $baseApk -or $_.FullName -ne $baseApk.FullName } | Sort-Object -Property Name)
+    return $ordered
+}
+
+# Detect split-APK sets queued individually (e.g. all files of an extracted bundle
+# browsed/checked one by one): same folder, exactly one base-like APK, and every
+# other file named like a split (config.* / split_config.*). Conservative by design.
+function Get-SplitApkGroup {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [string[]]$Paths
+    )
+
+    $byDirectory = @{}
+    foreach ($path in $Paths) {
+        if ([string]::IsNullOrWhiteSpace($path) -or [System.IO.Path]::GetExtension($path) -ne '.apk') { continue }
+        if (-not (Test-Path $path -PathType Leaf)) { continue }
+        $directory = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($path))
+        $existing = @()
+        if ($byDirectory.ContainsKey($directory)) { $existing = @($byDirectory[$directory]) }
+        if ($existing -notcontains $path) { $byDirectory[$directory] = @($existing + $path) }
+    }
+
+    $groups = @()
+    foreach ($directory in $byDirectory.Keys) {
+        $files = @($byDirectory[$directory])
+        if ($files.Count -lt 2) { continue }
+
+        $baseFiles = @($files | Where-Object { [System.IO.Path]::GetFileName($_) -match $script:BundleBaseApkPattern })
+        if ($baseFiles.Count -ne 1) { continue }
+
+        $basePath = $baseFiles[0]
+        $splitFiles = @($files | Where-Object { $_ -ne $basePath })
+        if (@($splitFiles | Where-Object { [System.IO.Path]::GetFileName($_) -notmatch $script:BundleSplitApkPattern }).Count -gt 0) { continue }
+
+        $orderedPaths = @($basePath) + @($splitFiles | Sort-Object)
+        $groups += [PSCustomObject]@{ Directory = $directory; BasePath = $basePath; Paths = [string[]]$orderedPaths }
+    }
+    return $groups
+}
+
+# Keep only the splits matching this device (primary ABI + closest density bucket).
+# Base APKs, feature splits, and language splits are always kept: the package manager
+# resolves those itself. Used only as a retry when install-multiple rejects the full set.
+function Select-CompatibleSplitApk {
+    [CmdletBinding()]
+    [OutputType([System.IO.FileInfo[]])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [System.IO.FileInfo[]]$ApkFiles,
+
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [string[]]$AbiList,
+
+        [int]$DensityDpi = 0
+    )
+
+    if ($ApkFiles.Count -le 1) { return [System.IO.FileInfo[]]$ApkFiles }
+
+    $abiTokens = @($AbiList | ForEach-Object { $_.Trim().Replace('-', '_') } | Where-Object { $_ -ne '' })
+
+    $getNameToken = {
+        param([string]$FileName, [string]$Pattern)
+        $match = [regex]::Match($FileName, $Pattern)
+        if ($match.Success) { return $match.Groups[1].Value.ToLowerInvariant() }
+        return $null
+    }
+
+    # Preferred ABI: first device ABI (in device preference order) present in the bundle.
+    $keptAbiToken = $null
+    if ($abiTokens.Count -gt 0) {
+        $presentAbiTokens = @($ApkFiles | ForEach-Object { & $getNameToken $_.Name $script:BundleAbiPattern } | Where-Object { $null -ne $_ })
+        foreach ($token in $abiTokens) {
+            if ($presentAbiTokens -contains $token) { $keptAbiToken = $token; break }
+        }
+    }
+
+    # Closest density bucket to the device density (ties go to the higher bucket).
+    $densityBuckets = [ordered]@{ ldpi = 120; mdpi = 160; tvdpi = 213; hdpi = 240; xhdpi = 320; xxhdpi = 480; xxxhdpi = 640 }
+    $keptDensityToken = $null
+    if ($DensityDpi -gt 0) {
+        $bestDiff = [int]::MaxValue
+        $bestBucket = -1
+        foreach ($bucketName in $densityBuckets.Keys) {
+            $diff = [math]::Abs($densityBuckets[$bucketName] - $DensityDpi)
+            if ($diff -lt $bestDiff -or ($diff -eq $bestDiff -and $densityBuckets[$bucketName] -gt $bestBucket)) {
+                $bestDiff = $diff
+                $bestBucket = $densityBuckets[$bucketName]
+                $keptDensityToken = $bucketName
+            }
+        }
+    }
+
+    $selected = @()
+    foreach ($file in $ApkFiles) {
+        if ($file.Name -match $script:BundleBaseApkPattern) { $selected += $file; continue }
+
+        $abiToken = & $getNameToken $file.Name $script:BundleAbiPattern
+        if ($null -ne $abiToken) {
+            if ($abiTokens.Count -eq 0) { $selected += $file }
+            elseif ($null -ne $keptAbiToken -and $abiToken -eq $keptAbiToken) { $selected += $file }
+            continue
+        }
+
+        $densityToken = & $getNameToken $file.Name $script:BundleDensityPattern
+        if ($null -ne $densityToken -and $densityToken -ne 'anydpi' -and $null -ne $keptDensityToken -and $densityToken -ne $keptDensityToken) { continue }
+
+        $selected += $file
+    }
+    return $selected
+}
+
+# Device ABI preference list, e.g. arm64-v8a,armeabi-v7a,armeabi (empty when unknown).
+function Get-TargetDeviceAbi {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$TargetDevice
+    )
+
+    try {
+        $result = Invoke-AdbCommandEx -ArgumentString "-s `"$TargetDevice`" shell getprop ro.product.cpu.abilist" -TimeoutSeconds 15
+        $line = (@($result.Output -split "`r?`n") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
+        if ([string]::IsNullOrWhiteSpace($line)) { return [string[]]@() }
+        $knownAbis = @('arm64-v8a', 'armeabi-v7a', 'armeabi', 'x86_64', 'x86', 'mips64', 'mips', 'riscv64')
+        return [string[]]@($line.Trim() -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $knownAbis -contains $_ })
+    } catch {
+        Write-Debug $_
+        return [string[]]@()
+    }
+}
+
+# Device screen density in dpi (0 when unknown). An "Override density" (wm) wins.
+function Get-TargetDeviceDensity {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$TargetDevice
+    )
+
+    try {
+        $result = Invoke-AdbCommandEx -ArgumentString "-s `"$TargetDevice`" shell wm density" -TimeoutSeconds 15
+        $overrideDensity = $null
+        $physicalDensity = $null
+        foreach ($line in ($result.Output -split "`r?`n")) {
+            if ($line -match 'Override density:\s*(\d+)') { $overrideDensity = [int]$Matches[1] }
+            elseif ($line -match 'Physical density:\s*(\d+)') { $physicalDensity = [int]$Matches[1] }
+        }
+        if ($null -ne $overrideDensity) { return $overrideDensity }
+        if ($null -ne $physicalDensity) { return $physicalDensity }
+
+        $propResult = Invoke-AdbCommandEx -ArgumentString "-s `"$TargetDevice`" shell getprop ro.sf.lcd_density" -TimeoutSeconds 15
+        $propLine = (@($propResult.Output -split "`r?`n") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
+        $densityValue = 0
+        if ($null -ne $propLine -and [int]::TryParse($propLine.Trim(), [ref]$densityValue)) { return $densityValue }
+        return 0
+    } catch {
+        Write-Debug $_
+        return 0
+    }
+}
+
+# Build the adb argument string for install-multiple (options before the APK paths).
+function Get-InstallMultipleArgument {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$TargetDevice,
+
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [System.IO.FileInfo[]]$ApkFiles,
+
+        [bool]$Reinstall = $false,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$InstallerSource
+    )
+
+    $argumentString = "-s `"$TargetDevice`" install-multiple"
+    if ($Reinstall) { $argumentString += " -r" }
+    $argumentString += " -i `"$InstallerSource`""
+    foreach ($file in $ApkFiles) { $argumentString += " `"$($file.FullName)`"" }
+    return $argumentString
 }
 
 # Dynamically parse the target device based on the active connection mode setting
 function Get-TargetDevice([bool]$IsWifiMode) {
-    $devicesOut = Invoke-AdbCommand "devices"
+    $devicesOut = Invoke-AdbCommand "devices" -TimeoutSeconds 15
     [string[]]$allLines = $devicesOut -split "`r?`n"
     [string[]]$validDevices = $allLines | Where-Object { $_ -match "`tdevice$" }
 
@@ -410,8 +852,8 @@ $menuWifi.Add_Click({
     Write-AppLog "Scanning network via mDNS (please wait 5 seconds)..."
 
     $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
-    Invoke-AdbCommand "devices" | Out-Null
-    Start-Sleep -Seconds 5
+    Invoke-AdbCommand "devices" -TimeoutSeconds 15 | Out-Null
+    Invoke-UiDelay -Milliseconds 5000
 
     $targetDev = Get-TargetDevice $true
     $autoDetected = -not [string]::IsNullOrEmpty($targetDev)
@@ -598,8 +1040,8 @@ $menuWifi.Add_Click({
             $txtWifi.Enabled = $false
 
             Write-AppLog "Retrying mDNS auto-discovery (wait 5 seconds)..."
-            Invoke-AdbCommand "devices" | Out-Null
-            Start-Sleep -Seconds 5
+            Invoke-AdbCommand "devices" -TimeoutSeconds 15 | Out-Null
+            Invoke-UiDelay -Milliseconds 5000
 
             $retryDev = Get-TargetDevice $true
             $retryDetected = -not [string]::IsNullOrEmpty($retryDev)
@@ -681,10 +1123,10 @@ $menuLogcat.Add_Click({
         return
     }
 
-    $script:targetDevLocked = $targetDev
+    $script:logcatTargetDevice = $targetDev
 
     $script:activeLogcatForm = New-Object System.Windows.Forms.Form
-    $script:activeLogcatForm.Text = "Logcat Viewer - Device: $script:targetDevLocked"
+    $script:activeLogcatForm.Text = "Logcat Viewer - Device: $script:logcatTargetDevice"
     $script:activeLogcatForm.Size = New-Object System.Drawing.Size(880, 500)
     $script:activeLogcatForm.StartPosition = "CenterScreen"
     $script:activeLogcatForm.MinimumSize = New-Object System.Drawing.Size(880, 400)
@@ -844,7 +1286,7 @@ $menuLogcat.Add_Click({
         $script:rtbLogs.Clear()
         $script:rtbLogs.AppendText("Initializing ADB Logcat stream...`n")
 
-        Invoke-AdbCommand "-s `"$($script:targetDevLocked)`" logcat -c" | Out-Null
+        Invoke-AdbCommand "-s `"$($script:logcatTargetDevice)`" logcat -c" | Out-Null
 
         $levelParam = "*:V"
         switch ($script:cmbLevel.SelectedIndex) {
@@ -856,7 +1298,7 @@ $menuLogcat.Add_Click({
             5 { $levelParam = "*:F" }
         }
 
-        $argList = @("-s", $script:targetDevLocked, "logcat")
+        $argList = @("-s", $script:logcatTargetDevice, "logcat")
 
         if ($script:chkCrash.Checked) {
             $argList += "AndroidRuntime:E"
@@ -884,7 +1326,7 @@ $menuLogcat.Add_Click({
 
             if (Test-Path $script:logFile -ErrorAction SilentlyContinue) {
                 $script:logStream = New-Object System.IO.FileStream($script:logFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-                $script:logReader = New-Object System.IO.StreamReader($script:logStream, [System.Text.Encoding]::Default, $true)
+                $script:logReader = New-Object System.IO.StreamReader($script:logStream, [System.Text.Encoding]::UTF8, $true)
 
                 $script:logTimer = New-Object System.Windows.Forms.Timer
                 $script:logTimer.Interval = 200
@@ -988,21 +1430,46 @@ $menuLogcat.Add_Click({
         $sfd.FileName = "logcat_$([DateTime]::Now.ToString('yyyyMMdd_HHmmss')).txt"
         $sfd.Filter = "Text Files (*.txt)|*.txt|Log Files (*.log)|*.log|All Files (*.*)|*.*"
 
-        if ($sfd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            Set-Content -Path $sfd.FileName -Value $script:rtbLogs.Text -Encoding UTF8 -ErrorAction SilentlyContinue
-            [void][System.Windows.Forms.MessageBox]::Show("Logcat saved successfully!", "Success", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        try {
+            if ($sfd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                Set-Content -Path $sfd.FileName -Value $script:rtbLogs.Text -Encoding UTF8 -ErrorAction Stop
+                [void][System.Windows.Forms.MessageBox]::Show("Logcat saved successfully!", "Success", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            }
+        } catch {
+            [void][System.Windows.Forms.MessageBox]::Show("Failed to save logcat: $($_.Exception.Message)", "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        } finally {
+            $sfd.Dispose()
         }
-        $sfd.Dispose()
     })
 
     $script:activeLogcatForm.Add_FormClosing({ Invoke-LogcatCleanup })
 
     $script:activeLogcatForm.Add_FormClosed({
+        Invoke-LogcatCleanup
         if ($null -ne $script:searchDebounceTimer) {
             $script:searchDebounceTimer.Stop()
             $script:searchDebounceTimer.Dispose()
             $script:searchDebounceTimer = $null
         }
+        if ($null -ne $script:ttSearch) {
+            try { $script:ttSearch.Dispose() } catch { Write-Debug $_ }
+            $script:ttSearch = $null
+        }
+        if ($null -ne $script:rtbLogs -and $null -ne $script:rtbLogs.Font) {
+            try { $script:rtbLogs.Font.Dispose() } catch { Write-Debug $_ }
+        }
+        # Release script-scope references so every reopened viewer does not
+        # keep the previous viewer's controls alive (memory leak).
+        $script:cmbLevel = $null
+        $script:chkCrash = $null
+        $script:lblSearch = $null
+        $script:txtSearchLog = $null
+        $script:btnStartLogcat = $null
+        $script:btnStopLogcat = $null
+        $script:btnClearLogcat = $null
+        $script:btnExportLogcat = $null
+        $script:rtbLogs = $null
+        $script:logcatTargetDevice = $null
         $script:activeLogcatForm.Dispose()
         $script:activeLogcatForm = $null
     })
@@ -1196,6 +1663,20 @@ $menuPullApp.Add_Click({
             return
         }
 
+        # The manually typed package name is untrusted input: it is interpolated into
+        # adb shell commands and into a local temp path ("temp_<pkg>"). Reject anything
+        # that is not a plain package name (blocks shell syntax and path traversal).
+        $validPackages = @()
+        foreach ($pkg in $packagesToPull) {
+            if (Test-PackageName -Name $pkg) { $validPackages += $pkg }
+            else { Write-AppLog "Skipping invalid package name: $pkg" }
+        }
+        if ($validPackages.Count -eq 0) {
+            [void][System.Windows.Forms.MessageBox]::Show("Please enter a valid package name (letters, digits, dot, underscore, hyphen only).", "Warning", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            return
+        }
+        $packagesToPull = $validPackages
+
         $pullForm.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
         $btnExecutePull.Enabled = $false
         $btnLoadApps.Enabled = $false
@@ -1204,6 +1685,8 @@ $menuPullApp.Add_Click({
         $listPull.Enabled = $false
 
         $tempDir = ""
+        $pullFailed = @()
+        $destPrefix = [System.IO.Path]::GetFullPath($txtDest.Text).TrimEnd('\', '/') + '\'
 
         try {
             foreach ($pkg in $packagesToPull) {
@@ -1213,18 +1696,30 @@ $menuPullApp.Add_Click({
                 $paths = @($rawPaths -split "`r?`n" | Where-Object { $_ -match "^package:" } | ForEach-Object { $_.Substring(8).Trim() })
 
                 if ($paths.Count -eq 0) {
+                    $pullFailed += $pkg
                     Invoke-ProgressUpdate -Control $script:pullProgress -Value 0 -Text "$pkg not found on device. Skipping."
                     Start-Sleep -Seconds 1
                     continue
                 }
 
                 $tempDir = Join-Path $txtDest.Text "temp_$pkg"
+                if (-not ([System.IO.Path]::GetFullPath($tempDir) + '\').StartsWith($destPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $pullFailed += $pkg
+                    Write-AppLog "Skipping $pkg`: unsafe temp path."
+                    continue
+                }
                 if (Test-Path $tempDir) { Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
                 New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
                 Invoke-ProgressUpdate -Control $script:pullProgress -Value 40 -Text "Pulling APK(s) for $pkg... 40%"
                 foreach ($p in $paths) {
                     Invoke-AdbCommand "-s `"$script:targetDevLocked`" pull `"$p`" `"$tempDir`"" | Out-Null
+                }
+
+                $pulledApks = @(Get-ChildItem -Path $tempDir -Filter *.apk -File -ErrorAction SilentlyContinue)
+                if ($pulledApks.Count -ne $paths.Count) {
+                    $pullFailed += $pkg
+                    Write-AppLog "Warning: only $($pulledApks.Count) of $($paths.Count) APK file(s) were pulled for $pkg."
                 }
 
                 Invoke-ProgressUpdate -Control $script:pullProgress -Value 60 -Text "Checking OBB data for $pkg... 60%"
@@ -1263,9 +1758,14 @@ $menuPullApp.Add_Click({
                 if (Test-Path $tempDir) { Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
             }
 
-            Invoke-ProgressUpdate -Control $script:pullProgress -Value 100 -Text "All selected apps successfully pulled! 100%"
-            [System.Media.SystemSounds]::Exclamation.Play()
-            [void][System.Windows.Forms.MessageBox]::Show("Pull complete! Check your destination folder.", "Success", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            if ($pullFailed.Count -eq 0) {
+                Invoke-ProgressUpdate -Control $script:pullProgress -Value 100 -Text "All selected apps successfully pulled! 100%"
+                [System.Media.SystemSounds]::Exclamation.Play()
+                [void][System.Windows.Forms.MessageBox]::Show("Pull complete! Check your destination folder.", "Success", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            } else {
+                Invoke-ProgressUpdate -Control $script:pullProgress -Value 0 -Text "Pull finished with errors."
+                [void][System.Windows.Forms.MessageBox]::Show("Pull finished, but these packages failed:`n$($pullFailed -join ', ')", "Completed With Errors", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            }
 
         } catch {
             Invoke-ProgressUpdate -Control $script:pullProgress -Value 0 -Text "Error occurred during pull."
@@ -1277,7 +1777,7 @@ $menuPullApp.Add_Click({
 
             if ($null -eq $script:logcatProcess -or $script:logcatProcess.HasExited) {
                 Write-AppLog "Releasing ADB interface lock after App Pull operation..."
-                Start-Process -FilePath "adb.exe" -ArgumentList "kill-server" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+                Stop-AdbServer
             }
 
             $pullForm.Cursor = [System.Windows.Forms.Cursors]::Default
@@ -1294,6 +1794,7 @@ $menuPullApp.Add_Click({
 
     [void]$pullForm.ShowDialog()
     $pullForm.Dispose()
+    $script:pullProgress = $null
 })
 
 [void]$menuTools.DropDownItems.Add($menuPullApp)
@@ -1569,7 +2070,7 @@ function Invoke-AppTheme([bool]$IsDark) {
     $log.BackColor = $bgControl
     $log.ForeColor = $fgText
     $txtCustomSource.BackColor = $bgControl
-    $txtCustomSource.ForeColor = $txtCustomSource.ForeColor = $fgText
+    $txtCustomSource.ForeColor = $fgText
 
     $grpSource.ForeColor = $fgText
     $radPlayStore.ForeColor = $fgText
@@ -1654,12 +2155,23 @@ function Import-ApkList {
     $list.Items.Clear()
     $script:apkMap.Clear()
 
-    $files = Get-ChildItem -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '\.(apk|apks|xapk|apkm|zip)$' }
+    $files = @(Get-ChildItem -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '\.(apk|apks|xapk|apkm|zip)$' })
 
     foreach ($f in $files) {
         $sizeMB = [math]::Round($f.Length / 1MB, 2)
         $displayText = "$($f.FullName) ($sizeMB MB)"
         $script:apkMap[$displayText] = $f.FullName
+        [void]$list.Items.Add($displayText, $false)
+    }
+
+    # Extracted bundle folders (e.g. an unpacked .apks) are queueable as a whole.
+    $bundleFolders = @(Get-ChildItem -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.(apks|xapk|apkm|zip)$' })
+    foreach ($folder in $bundleFolders) {
+        $sizeBytes = (Get-ChildItem -Path $folder.FullName -File -Recurse -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+        if ($null -eq $sizeBytes) { $sizeBytes = 0 }
+        $sizeMB = [math]::Round($sizeBytes / 1MB, 2)
+        $displayText = "$($folder.FullName) ($sizeMB MB)"
+        $script:apkMap[$displayText] = $folder.FullName
         [void]$list.Items.Add($displayText, $false)
     }
 }
@@ -1690,15 +2202,32 @@ $list.Add_DragDrop({
 
     foreach ($file in $droppedFiles) {
         $fileInfo = Get-Item $file -ErrorAction SilentlyContinue
+        if ($null -eq $fileInfo) { continue }
 
-        if ($null -ne $fileInfo -and $fileInfo.Extension -match '\.(apk|apks|xapk|apkm|zip)$') {
-            $sizeMB = [math]::Round($fileInfo.Length / 1MB, 2)
-            $displayText = "$($fileInfo.FullName) ($sizeMB MB)"
-
-            if (-not $script:apkMap.ContainsKey($displayText)) {
-                $script:apkMap[$displayText] = $fileInfo.FullName
-                [void]$list.Items.Add($displayText, $true)
+        $sizeBytes = $null
+        if ($fileInfo.PSIsContainer) {
+            # Accept whole bundle folders: named *.apks/*.xapk/*.apkm/*.zip, or any
+            # folder whose top level holds a base APK (an extracted split bundle).
+            $isBundleFolder = ($fileInfo.Name -match '\.(apks|xapk|apkm|zip)$')
+            if (-not $isBundleFolder) {
+                $topLevelApks = @(Get-ChildItem -Path $fileInfo.FullName -Filter '*.apk' -File -ErrorAction SilentlyContinue)
+                $isBundleFolder = ($null -ne (Resolve-BundleBaseApk -ApkFiles $topLevelApks))
             }
+            if (-not $isBundleFolder) { continue }
+            $sizeBytes = (Get-ChildItem -Path $fileInfo.FullName -File -Recurse -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+            if ($null -eq $sizeBytes) { $sizeBytes = 0 }
+        } elseif ($fileInfo.Extension -match '\.(apk|apks|xapk|apkm|zip)$') {
+            $sizeBytes = $fileInfo.Length
+        } else {
+            continue
+        }
+
+        $sizeMB = [math]::Round($sizeBytes / 1MB, 2)
+        $displayText = "$($fileInfo.FullName) ($sizeMB MB)"
+
+        if (-not $script:apkMap.ContainsKey($displayText)) {
+            $script:apkMap[$displayText] = $fileInfo.FullName
+            [void]$list.Items.Add($displayText, $true)
         }
     }
 })
@@ -1744,11 +2273,12 @@ $btnExportLog.Add_Click({
 
     try {
         if ($saveFileDialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            Set-Content -Path $saveFileDialog.FileName -Value $log.Text -Encoding UTF8 -ErrorAction SilentlyContinue
+            Set-Content -Path $saveFileDialog.FileName -Value $log.Text -Encoding UTF8 -ErrorAction Stop
             [void][System.Windows.Forms.MessageBox]::Show("Log successfully exported!", "Success", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         }
-    }
-    finally {
+    } catch {
+        [void][System.Windows.Forms.MessageBox]::Show("Failed to export log: $($_.Exception.Message)", "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+    } finally {
         $saveFileDialog.Dispose()
     }
 })
@@ -1766,7 +2296,8 @@ $btnBrowse.Add_Click({
     try {
         if ($openFileDialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             foreach ($file in $openFileDialog.FileNames) {
-                $fileInfo = Get-Item $file
+                $fileInfo = Get-Item $file -ErrorAction SilentlyContinue
+                if ($null -eq $fileInfo) { continue }
                 $sizeMB = [math]::Round($fileInfo.Length / 1MB, 2)
                 $displayText = "$($fileInfo.FullName) ($sizeMB MB)"
 
@@ -1973,7 +2504,14 @@ $btnUninstall.Add_Click({
                 $inputForm.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
 
                 function Get-PackageList($rawOutput) {
-                    return @($rawOutput -split "`r?`n" | Where-Object { $_ -match "^package:" } | ForEach-Object { $_.Replace("package:","").Trim() } | Sort-Object -Unique)
+                    # `pm list packages -f` emits "package:<path>=<name>"; every other
+                    # flag emits plain "package:<name>". Normalize both to the name.
+                    return @($rawOutput -split "`r?`n" | Where-Object { $_ -match "^package:" } | ForEach-Object {
+                        $entry = $_.Replace("package:", "").Trim()
+                        $separatorIndex = $entry.IndexOf('=')
+                        if ($separatorIndex -ge 0) { $entry = $entry.Substring($separatorIndex + 1).Trim() }
+                        $entry
+                    } | Sort-Object -Unique)
                 }
 
                 $rawThirdParty = Invoke-AdbCommand "-s `"$targetDev`" shell pm list packages -3"
@@ -2024,6 +2562,8 @@ $btnUninstall.Add_Click({
                 [void][System.Windows.Forms.MessageBox]::Show("Detailed package list exported successfully!`n`nYou can open the text file to browse categories, copy the desired package name, and paste it into the uninstall field.", "Export Success", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
             }
             $sfd.Dispose()
+        } catch {
+            [void][System.Windows.Forms.MessageBox]::Show("Failed to export package list: $($_.Exception.Message)", "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
         } finally {
             $btnExportPkgs.Enabled = $true
             $btnOk.Enabled = $true
@@ -2094,7 +2634,7 @@ $btnUninstall.Add_Click({
 
                 if ($null -eq $script:logcatProcess -or $script:logcatProcess.HasExited) {
                     Write-AppLog "Releasing ADB USB interface lock..."
-                    Start-Process -FilePath "adb.exe" -ArgumentList "kill-server" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+                    Stop-AdbServer
                 }
 
                 $btnInstall.Enabled = $true
@@ -2107,6 +2647,29 @@ $btnUninstall.Add_Click({
         $inputForm.Dispose()
     }
 })
+
+# Enable/disable every main-window control involved in an install run. Single
+# source of truth so the start/failure/finish paths can never drift apart.
+function Set-InstallControlsEnabled {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param([bool]$Enabled)
+
+    if (-not $PSCmdlet.ShouldProcess("main window controls", "Enabled = $Enabled")) { return }
+    $btnInstall.Enabled = $Enabled
+    $btnUninstall.Enabled = $Enabled
+    $menuStrip.Enabled = $Enabled
+    $btnRefresh.Enabled = $Enabled
+    $btnSelectAll.Enabled = $Enabled
+    $btnUnselectAll.Enabled = $Enabled
+    $btnRemove.Enabled = $Enabled
+    $btnBrowse.Enabled = $Enabled
+    $btnClearLog.Enabled = $Enabled
+    $btnExportLog.Enabled = $Enabled
+    $chkReinstall.Enabled = $Enabled
+    $chkDarkMode.Enabled = $Enabled
+    $grpSource.Enabled = $Enabled
+    $list.AllowDrop = $Enabled
+}
 
 $btnInstall.Add_Click({
 
@@ -2128,22 +2691,13 @@ $btnInstall.Add_Click({
         $installerSource = $txtCustomSource.Text.Trim()
     }
 
-    $btnInstall.Enabled = $false
-    $btnUninstall.Enabled = $false
-    $menuStrip.Enabled = $false
-    $btnRefresh.Enabled = $false
-    $btnSelectAll.Enabled = $false
-    $btnUnselectAll.Enabled = $false
-    $btnRemove.Enabled = $false
-    $btnBrowse.Enabled = $false
-    $btnClearLog.Enabled = $false
-    $btnExportLog.Enabled = $false
-    $chkReinstall.Enabled = $false
-    $chkDarkMode.Enabled = $false
-    $grpSource.Enabled = $false
-    Invoke-ProgressUpdate -Control $script:mainProgress -Value 0 -Text "Ready"
+    if (-not (Test-PackageName -Name $installerSource)) {
+        [void][System.Windows.Forms.MessageBox]::Show("Invalid installer source '$installerSource'. Use a plain package name (letters, digits, dot, underscore, hyphen only).", "Warning", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
 
-    $list.AllowDrop = $false
+    Set-InstallControlsEnabled -Enabled $false
+    Invoke-ProgressUpdate -Control $script:mainProgress -Value 0 -Text "Ready"
 
     try {
         Write-AppLog "--------------------------------"
@@ -2156,128 +2710,162 @@ $btnInstall.Add_Click({
             Write-AppLog "Error: No active $modeStr device found."
             [void][System.Windows.Forms.MessageBox]::Show("No active $modeStr device detected! Please check your connection or switch the Source Connection in the Settings menu.", "Device Not Found", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
 
-            $btnInstall.Enabled = $true
-            $btnUninstall.Enabled = $true
-            $menuStrip.Enabled = $true
-            $btnRefresh.Enabled = $true
-            $btnSelectAll.Enabled = $true
-            $btnUnselectAll.Enabled = $true
-            $btnRemove.Enabled = $true
-            $btnBrowse.Enabled = $true
-            $btnClearLog.Enabled = $true
-            $btnExportLog.Enabled = $true
-            $chkReinstall.Enabled = $true
-            $chkDarkMode.Enabled = $true
-            $grpSource.Enabled = $true
-            $list.AllowDrop = $true
             return
         }
 
         Write-AppLog "Target device: $targetDev"
 
         $snapshotItems = @($list.CheckedItems)
+        $succeededPackages = @()
+        $failedPackages = @()
+        $processedCount = 0
+
+        # Split APKs queued one-by-one (same folder, one base-like file, rest config.*)
+        # are installed together as a set instead of failing one-by-one as singles.
+        $snapshotPaths = @($snapshotItems | ForEach-Object { $script:apkMap[$_] } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $splitGroupByPath = @{}
+        foreach ($group in @(Get-SplitApkGroup -Paths $snapshotPaths)) {
+            foreach ($groupPath in $group.Paths) { $splitGroupByPath[$groupPath] = $group }
+        }
+        $processedGroups = @{}
 
         foreach ($itemText in $snapshotItems) {
             Invoke-ProgressUpdate -Control $script:mainProgress -Value 0 -Text "Starting..."
             $apk = $script:apkMap[$itemText]
+            if ([string]::IsNullOrWhiteSpace($apk)) {
+                Write-AppLog "Skipping '$itemText': file path is no longer available."
+                $failedPackages += $itemText
+                $processedCount++
+                continue
+            }
             $originalName = Split-Path $apk -Leaf
             $ext = [System.IO.Path]::GetExtension($apk).ToLower()
+
+            $splitGroup = $splitGroupByPath[$apk]
+            if ($null -ne $splitGroup) {
+                if ($processedGroups.ContainsKey($splitGroup.BasePath)) { continue }
+                $processedGroups[$splitGroup.BasePath] = $true
+            }
+
+            $processedCount++
+            $isContainer = (Test-Path $apk -PathType Container)
+            $isBundleMode = ($null -ne $splitGroup -or $isContainer -or $ext -match '\.(apks|xapk|apkm|zip)$')
 
             Write-AppLog "--------------------------------"
             Write-AppLog "Processing: $originalName"
 
-            if ($ext -match '\.(apks|xapk|apkm|zip)$') {
-                Write-AppLog "Detected Bundle/Split Package ($ext). Validating & Extracting..."
-                Invoke-ProgressUpdate -Control $script:mainProgress -Value 10 -Text "Validating Archive... 10%"
+            if ($isBundleMode) {
+                $tempExtDir = $null
+                $bundleDir = $null
+                $splitApks = @()
+                $extractionFailed = $false
 
-                # Check for ZIP bombs before extracting
-                $isValid = $true
-                $zip = $null
-                try {
-                    $zip = [System.IO.Compression.ZipFile]::OpenRead($apk)
-                    if ($zip.Entries.Count -gt 10000) {
-                        Write-AppLog "Error: Archive contains too many entries ($($zip.Entries.Count)). Skipping to prevent CPU exhaustion."
-                        $isValid = $false
-                    } else {
-                        $totalUncompressedSize = 0
-                        foreach ($entry in $zip.Entries) { $totalUncompressedSize += $entry.Length }
-                        if (([math]::Round($totalUncompressedSize / 1MB, 2)) -gt 3500) {
-                            Write-AppLog "Error: Uncompressed size is dangerously large (> 3.5GB). Skipping to prevent resource exhaustion."
-                            $isValid = $false
-                        }
+                if ($null -ne $splitGroup) {
+                    Write-AppLog "Detected split APK set ($($splitGroup.Paths.Count) files in one folder). Installing together via install-multiple..."
+                    $splitApks = @($splitGroup.Paths | ForEach-Object { Get-Item $_ -ErrorAction SilentlyContinue } | Where-Object { $null -ne $_ })
+                } elseif ($isContainer) {
+                    Write-AppLog "Detected Bundle Folder. Scanning split APKs..."
+                    $bundleDir = $apk
+                } else {
+                    Write-AppLog "Detected Bundle/Split Package ($ext). Validating & Extracting..."
+                    Invoke-ProgressUpdate -Control $script:mainProgress -Value 10 -Text "Validating Archive... 10%"
+                    Invoke-ProgressUpdate -Control $script:mainProgress -Value 20 -Text "Extracting Bundle... 20%"
+
+                    $tempExtDir = Join-Path ([System.IO.Path]::GetTempPath()) "bundle_$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+                    New-Item -ItemType Directory -Path $tempExtDir -Force | Out-Null
+
+                    try {
+                        # Single pass: zip-bomb caps (10000 entries / 3.5 GB) and
+                        # zip-slip path-traversal checks before extraction.
+                        $null = Expand-SafeArchive -ArchivePath $apk -DestinationPath $tempExtDir
+                        $bundleDir = $tempExtDir
+                    } catch {
+                        $extractionFailed = $true
+                        $failedPackages += $originalName
+                        Write-AppLog "Error: Failed to extract bundle '$originalName': $($_.Exception.Message). Skipping..."
                     }
-                } catch {
-                    Write-AppLog "Error: Failed to read archive structure. The file might be corrupted."
-                    $isValid = $false
-                } finally {
-                    if ($null -ne $zip) { $zip.Dispose() }
                 }
 
-                if (-not $isValid) { continue }
+                if (-not $extractionFailed -and $null -eq $splitGroup -and -not [string]::IsNullOrEmpty($bundleDir)) {
+                    $splitApks = @(Find-BundleApkFile -Path $bundleDir)
+                }
 
-                Invoke-ProgressUpdate -Control $script:mainProgress -Value 20 -Text "Extracting Bundle... 20%"
-                $tempExtDir = Join-Path ([System.IO.Path]::GetTempPath()) "bundle_$([Guid]::NewGuid().ToString('N').Substring(0,8))"
-                New-Item -ItemType Directory -Path $tempExtDir -Force | Out-Null
-
-                try {
-                    [System.Windows.Forms.Application]::DoEvents()
-                    [System.IO.Compression.ZipFile]::ExtractToDirectory($apk, $tempExtDir)
-
-                    $baseApkCheck = Get-ChildItem -Path $tempExtDir -Filter 'base.apk' -Recurse
-                    if (-not $baseApkCheck) {
-                        Write-AppLog "Error: 'base.apk' is missing from the bundle. Invalid archive structure. Skipping..."
-                        continue
-                    }
-
-                    $splitApks = Get-ChildItem -Path $tempExtDir -Filter *.apk -Recurse
+                if (-not $extractionFailed) {
+                    # Base APK may be "base.apk" (bundletool/APKMirror) or a suffixed
+                    # name such as "base-487-lspatched.apk" (LSPatch-style bundles).
+                    $baseApkFile = Resolve-BundleBaseApk -ApkFiles $splitApks
 
                     if ($splitApks.Count -eq 0) {
+                        $failedPackages += $originalName
                         Write-AppLog "Error: No valid APK files found inside the bundle."
-                        continue
-                    }
-
-                    if ($splitApks.Count -gt 150) {
+                    } elseif ($null -eq $baseApkFile) {
+                        $failedPackages += $originalName
+                        Write-AppLog "Error: No base APK (base.apk or base-*.apk) found in the bundle. Invalid archive structure. Skipping..."
+                    } elseif ($splitApks.Count -gt 150) {
+                        $failedPackages += $originalName
                         Write-AppLog "Error: APK fragment count exceeds safe limit ($($splitApks.Count) files). Skipping to prevent command-line overflow."
-                        continue
-                    }
+                    } else {
+                        Write-AppLog "Found $($splitApks.Count) split APKs (base: $($baseApkFile.Name)). Installing via install-multiple..."
+                        Write-AppLog "(Fake Source: $installerSource)"
+                        if ($chkReinstall.Checked) { Write-AppLog "(Using -r flag for reinstallation)" }
+                        Invoke-ProgressUpdate -Control $script:mainProgress -Value 50 -Text "Installing Split APKs... 50%"
 
-                    Write-AppLog "Found $($splitApks.Count) split APKs. Installing via install-multiple..."
-                    Write-AppLog "(Fake Source: $installerSource)"
-                    Invoke-ProgressUpdate -Control $script:mainProgress -Value 50 -Text "Installing Split APKs... 50%"
+                        $multipleArgs = Get-InstallMultipleArgument -TargetDevice $targetDev -ApkFiles $splitApks -Reinstall:$chkReinstall.Checked -InstallerSource $installerSource
+                        $installEx = Invoke-AdbCommandEx -ArgumentString $multipleArgs
+                        Write-AppLog "Result: $($installEx.Output)"
+                        $installOk = Test-InstallSuccess -Output $installEx.Output -ExitCode $installEx.ExitCode
 
-                    $multipleArgs = "-s `"$targetDev`" install-multiple"
-                    if ($chkReinstall.Checked) {
-                        Write-AppLog "(Using -r flag for reinstallation)"
-                        $multipleArgs += " -r"
-                    }
-                    $multipleArgs += " -i $installerSource"
+                        if (-not $installOk) {
+                            # Universal bundles (like the LSPatch one) carry splits for
+                            # every ABI/density; some devices reject that full set.
+                            # Retry once with only this device's compatible splits.
+                            Write-AppLog "install-multiple was rejected; retrying with device-compatible splits only..."
+                            $deviceAbis = @(Get-TargetDeviceAbi -TargetDevice $targetDev)
+                            $deviceDensity = Get-TargetDeviceDensity -TargetDevice $targetDev
+                            $compatibleApks = @(Select-CompatibleSplitApk -ApkFiles $splitApks -AbiList $deviceAbis -DensityDpi $deviceDensity)
+                            if ($compatibleApks.Count -gt 0 -and $compatibleApks.Count -lt $splitApks.Count) {
+                                Write-AppLog "Retrying install-multiple with $($compatibleApks.Count) compatible APK(s)..."
+                                $retryArgs = Get-InstallMultipleArgument -TargetDevice $targetDev -ApkFiles $compatibleApks -Reinstall:$chkReinstall.Checked -InstallerSource $installerSource
+                                $retryEx = Invoke-AdbCommandEx -ArgumentString $retryArgs
+                                Write-AppLog "Retry result: $($retryEx.Output)"
+                                $installOk = Test-InstallSuccess -Output $retryEx.Output -ExitCode $retryEx.ExitCode
+                            } else {
+                                Write-AppLog "No incompatible splits to filter out; keeping the original result."
+                            }
+                        }
 
-                    foreach ($s in $splitApks) {
-                        $multipleArgs += " `"$($s.FullName)`""
-                    }
+                        Invoke-ProgressUpdate -Control $script:mainProgress -Value 80 -Text "Finishing Installation... 80%"
 
-                    $installResult = Invoke-AdbCommand $multipleArgs
-                    Write-AppLog "Result: $installResult"
-                    Invoke-ProgressUpdate -Control $script:mainProgress -Value 80 -Text "Finishing Installation... 80%"
+                        if ($installOk) {
+                            $succeededPackages += $originalName
 
-                    $obbFolder = Join-Path $tempExtDir "Android\obb"
-                    if (Test-Path $obbFolder) {
-                        $obbItems = Get-ChildItem -Path $obbFolder -Directory
-                        foreach ($obbAppFolder in $obbItems) {
-                            Write-AppLog "Found OBB data. Pushing $($obbAppFolder.Name) to device..."
-                            [System.Windows.Forms.Application]::DoEvents()
-                            $pushObbArg = "-s `"$targetDev`" push `"$($obbAppFolder.FullName)`" `"/sdcard/Android/obb/`""
-                            $pushObbResult = Invoke-AdbCommand $pushObbArg
-                            Write-AppLog "OBB Push Result: $pushObbResult"
+                            if (-not [string]::IsNullOrEmpty($bundleDir)) {
+                                $obbFolder = Join-Path $bundleDir "Android\obb"
+                                if (Test-Path $obbFolder) {
+                                    $obbItems = Get-ChildItem -Path $obbFolder -Directory
+                                    foreach ($obbAppFolder in $obbItems) {
+                                        Write-AppLog "Found OBB data. Pushing $($obbAppFolder.Name) to device..."
+                                        [System.Windows.Forms.Application]::DoEvents()
+                                        $pushObbArg = "-s `"$targetDev`" push `"$($obbAppFolder.FullName)`" `"/sdcard/Android/obb/`""
+                                        $pushObbResult = Invoke-AdbCommand $pushObbArg
+                                        Write-AppLog "OBB Push Result: $pushObbResult"
+                                    }
+                                }
+                            }
+
+                            Invoke-ProgressUpdate -Control $script:mainProgress -Value 100 -Text "Completed: $originalName 100%"
+                        } else {
+                            $failedPackages += $originalName
+                            Write-AppLog "Error: Installation failed for '$originalName'."
+                            Invoke-ProgressUpdate -Control $script:mainProgress -Value 0 -Text "Failed: $originalName"
                         }
                     }
+                }
 
-                    Invoke-ProgressUpdate -Control $script:mainProgress -Value 100 -Text "Completed: $originalName 100%"
-
-                } catch {
-                    Write-AppLog "Extraction or installation failed: $_"
-                } finally {
-                    if (Test-Path $tempExtDir) { Remove-Item $tempExtDir -Recurse -Force -ErrorAction SilentlyContinue }
+                # Only the temp extraction folder is ours to delete; a dropped
+                # bundle folder belongs to the user and must stay untouched.
+                if (-not [string]::IsNullOrEmpty($tempExtDir) -and (Test-Path $tempExtDir)) {
+                    Remove-Item $tempExtDir -Recurse -Force -ErrorAction SilentlyContinue
                 }
             } else {
                 # Handle standard single APK
@@ -2287,25 +2875,37 @@ $btnInstall.Add_Click({
                 Invoke-ProgressUpdate -Control $script:mainProgress -Value 30 -Text "Pushing to Device... 30%"
 
                 $pushArg = "-s `"$targetDev`" push `"$apk`" `"/data/local/tmp/$safeName`""
-                $pushResult = Invoke-AdbCommand $pushArg
-                Write-AppLog $pushResult
+                $pushEx = Invoke-AdbCommandEx -ArgumentString $pushArg
+                Write-AppLog $pushEx.Output
 
-                Write-AppLog "Installing..."
-                Write-AppLog "(Fake Source: $installerSource)"
-                Invoke-ProgressUpdate -Control $script:mainProgress -Value 70 -Text "Installing APK... 70%"
-
-                if ($chkReinstall.Checked) {
-                    Write-AppLog "(Using -r flag for reinstallation)"
-                    $installArg = "-s `"$targetDev`" shell pm install -r -i $installerSource `"/data/local/tmp/$safeName`""
+                $installOk = $false
+                if ($pushEx.ExitCode -ne 0) {
+                    Write-AppLog "Error: Failed to push '$originalName' to the device. Skipping install."
                 } else {
-                    Write-AppLog "(Clean install, not using -r flag)"
-                    $installArg = "-s `"$targetDev`" shell pm install -i $installerSource `"/data/local/tmp/$safeName`""
+                    Write-AppLog "Installing..."
+                    Write-AppLog "(Fake Source: $installerSource)"
+                    Invoke-ProgressUpdate -Control $script:mainProgress -Value 70 -Text "Installing APK... 70%"
+
+                    if ($chkReinstall.Checked) {
+                        Write-AppLog "(Using -r flag for reinstallation)"
+                        $installArg = "-s `"$targetDev`" shell pm install -r -i `"$installerSource`" `"/data/local/tmp/$safeName`""
+                    } else {
+                        Write-AppLog "(Clean install, not using -r flag)"
+                        $installArg = "-s `"$targetDev`" shell pm install -i `"$installerSource`" `"/data/local/tmp/$safeName`""
+                    }
+
+                    $installEx = Invoke-AdbCommandEx -ArgumentString $installArg
+                    Write-AppLog "Result: $($installEx.Output)"
+                    $installOk = Test-InstallSuccess -Output $installEx.Output -ExitCode $installEx.ExitCode
                 }
 
-                $installResult = Invoke-AdbCommand $installArg
-                Write-AppLog "Result: $installResult"
-
-                Invoke-ProgressUpdate -Control $script:mainProgress -Value 100 -Text "Completed: $originalName 100%"
+                if ($installOk) {
+                    $succeededPackages += $originalName
+                    Invoke-ProgressUpdate -Control $script:mainProgress -Value 100 -Text "Completed: $originalName 100%"
+                } else {
+                    $failedPackages += $originalName
+                    Invoke-ProgressUpdate -Control $script:mainProgress -Value 0 -Text "Failed: $originalName"
+                }
 
                 for ($w = 0; $w -lt 15; $w++) {
                     [System.Windows.Forms.Application]::DoEvents()
@@ -2317,7 +2917,10 @@ $btnInstall.Add_Click({
         }
 
         Write-AppLog "--------------------------------"
-        Write-AppLog "All selected packages have been processed."
+        Write-AppLog "Processed $processedCount package(s): $($succeededPackages.Count) succeeded, $($failedPackages.Count) failed."
+        if ($failedPackages.Count -gt 0) {
+            Write-AppLog "Failed: $($failedPackages -join '; ')"
+        }
         [System.Media.SystemSounds]::Exclamation.Play()
 
     }
@@ -2331,25 +2934,12 @@ $btnInstall.Add_Click({
 
         if ($null -eq $script:logcatProcess -or $script:logcatProcess.HasExited) {
             Write-AppLog "Releasing ADB USB interface lock..."
-            Start-Process -FilePath "adb.exe" -ArgumentList "kill-server" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+            Stop-AdbServer
         }
 
         Start-Sleep -Seconds 1
         Invoke-ProgressUpdate -Control $script:mainProgress -Value 0 -Text "Ready"
-        $btnInstall.Enabled = $true
-        $btnUninstall.Enabled = $true
-        $menuStrip.Enabled = $true
-        $btnRefresh.Enabled = $true
-        $btnSelectAll.Enabled = $true
-        $btnUnselectAll.Enabled = $true
-        $btnRemove.Enabled = $true
-        $btnBrowse.Enabled = $true
-        $btnClearLog.Enabled = $true
-        $btnExportLog.Enabled = $true
-        $chkReinstall.Enabled = $true
-        $chkDarkMode.Enabled = $true
-        $grpSource.Enabled = $true
-        $list.AllowDrop = $true
+        Set-InstallControlsEnabled -Enabled $true
     }
 })
 
@@ -2359,7 +2949,10 @@ $form.Add_FormClosing({
     }
 })
 
-[void]$form.ShowDialog()
-
-Start-Process -FilePath "adb.exe" -ArgumentList "kill-server" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
-$form.Dispose()
+try {
+    [void]$form.ShowDialog()
+} finally {
+    Stop-AdbServer
+    Stop-AuditTranscript
+    $form.Dispose()
+}

@@ -71,7 +71,7 @@ This tool gives you a clean graphical interface for common ADB operations—like
 
 * **Dark Mode:** Built-in toggle for a dark theme interface.
 * **Process Management:** Automatically terminates the ADB daemon after tasks are completed to allow safe USB ejection. Cleans up temporary proxy files and background processes when closed to ensure zero memory leaks.
-* **Bundle Support:** Natively process and install `.apk`, `.apkm`, `.xapk`, `.apks`, and raw `.zip` files! It automatically extracts them in the background, pushes the split packages via `install-multiple` adb command, and even auto-pushes OBB data if detected.
+* **Bundle Support:** Natively process and install `.apk`, `.apkm`, `.xapk`, `.apks`, and raw `.zip` files! It automatically extracts them in the background, pushes the split packages via `install-multiple` adb command, and even auto-pushes OBB data if detected. The base APK may be named `base.apk` or suffixed (e.g. `base-487-lspatched.apk` from LSPatch-style bundles). Already-extracted bundle **folders** can be dragged in as-is, and split APKs from the same folder checked together are installed as one set. If a device rejects a universal bundle containing every ABI/density split, the tool automatically retries with only the splits matching your device.
 
 > [!WARNING]
 > **📦 Wait, what about `.aab` (Android App Bundle) files?**

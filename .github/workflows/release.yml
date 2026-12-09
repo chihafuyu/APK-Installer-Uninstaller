@@ -27,6 +27,17 @@ jobs:
           Set-PSRepository PSGallery -InstallationPolicy Trusted
           Install-Module -Name ps2exe -Force -AcceptLicense
 
+      - name: Lint PowerShell script
+        shell: powershell
+        run: |
+          Install-Module -Name PSScriptAnalyzer -Force -AcceptLicense
+          $results = @(Invoke-ScriptAnalyzer -Path "APK-Installer-Uninstaller.ps1" -Severity Warning,Error)
+          if ($results.Count -gt 0) {
+            $results | Format-Table RuleName, Severity, Line, Message -AutoSize | Out-String -Width 300 | Write-Host
+            throw "PSScriptAnalyzer found $($results.Count) issue(s)."
+          }
+          Write-Host "PSScriptAnalyzer: clean (no Warning/Error findings)."
+
       - name: Compile PS1 to EXE
         shell: powershell
         # Compiles the PowerShell script into a standalone Windows executable dynamically
