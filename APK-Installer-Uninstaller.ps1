@@ -342,6 +342,14 @@ function Invoke-ProgressUpdate {
 $script:PATTERN_WIFI_DEVICE = "\._adb-tls-connect\._tcp"
 $script:PATTERN_IP_PORT = "\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+\b"
 
+# Log buffer limits: wide rolling windows that trim the oldest lines instead of
+# wiping everything. Hard caps stay in place so memory growth remains bounded,
+# but the retained history is several times larger than the previous fixed clears.
+$script:MainLogMaxChars = 1000000
+$script:MainLogTrimToChars = 800000
+$script:LogcatMaxBufferChars = 4000000
+$script:LogcatTrimBufferChars = 3000000
+
 # Script scope variables for the Logcat viewer window
 $script:activeLogcatForm = $null
 $script:logcatProcess = $null
@@ -351,6 +359,11 @@ $script:logReader = $null
 $script:logTimer = $null
 $script:searchDebounceTimer = $null
 $script:logcatTargetDevice = $null
+$script:logcatPackageFilter = ""
+$script:logcatFilterProcessIds = @()
+$script:logcatTickCount = 0
+$script:pidRefreshProcess = $null
+$script:pidRefreshFile = ""
 
 # Ensure proper memory clearance and kill orphaned ADB sub-processes.
 # NOTE: the search debounce timer is intentionally NOT touched here; it belongs to
@@ -384,6 +397,21 @@ function Invoke-LogcatCleanup {
         }
         $script:logFile = ""
     }
+
+    if ($null -ne $script:pidRefreshProcess) {
+        if (-not $script:pidRefreshProcess.HasExited) {
+            Start-Process "taskkill.exe" -ArgumentList "/F /T /PID $($script:pidRefreshProcess.Id)" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+        }
+        try { $script:pidRefreshProcess.Dispose() } catch { Write-Debug $_ }
+        $script:pidRefreshProcess = $null
+    }
+    if (-not [string]::IsNullOrWhiteSpace($script:pidRefreshFile)) {
+        Remove-Item $script:pidRefreshFile -Force -ErrorAction SilentlyContinue
+        $script:pidRefreshFile = ""
+    }
+    $script:logcatPackageFilter = ""
+    $script:logcatFilterProcessIds = @()
+    $script:logcatTickCount = 0
 }
 
 # Main Application Window Layout
@@ -410,11 +438,17 @@ $menuExit.Add_Click({ $form.Close() })
 $menuSettings = New-Object System.Windows.Forms.ToolStripMenuItem("Settings")
 $menuSource = New-Object System.Windows.Forms.ToolStripMenuItem("Source Connection")
 
+# Automatic: try USB Cable first, then Local Wi-Fi (with one mDNS rediscovery pass).
+$menuAuto = New-Object System.Windows.Forms.ToolStripMenuItem("Automatic (USB, then Wi-Fi)")
+$menuAuto.Checked = $true
+
 $menuUsb = New-Object System.Windows.Forms.ToolStripMenuItem("USB Cable")
-$menuUsb.Checked = $true
+$menuUsb.Checked = $false
 
 $menuWifi = New-Object System.Windows.Forms.ToolStripMenuItem("Wireless (Local Wi-Fi)")
 $menuWifi.Checked = $false
+
+$menuCheckAdb = New-Object System.Windows.Forms.ToolStripMenuItem("Check for ADB Updates")
 
 # =======================================================================================
 # ADB execution core
@@ -536,6 +570,37 @@ function Invoke-UiDelay {
         [System.Windows.Forms.Application]::DoEvents()
         Start-Sleep -Milliseconds 50
     }
+}
+
+# Trim the oldest lines from a log control once it exceeds $MaxChars, keeping the
+# most recent $TrimToChars characters (cut at a line boundary). Returns $true when
+# anything was removed. Works for both TextBox and RichTextBox (TextBoxBase).
+function Remove-ExcessBufferText {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Windows.Forms.TextBoxBase]$Control,
+
+        [int]$MaxChars = 1000000,
+
+        [int]$TrimToChars = 800000
+    )
+
+    if ($Control.TextLength -le $MaxChars) { return $false }
+    if (-not $PSCmdlet.ShouldProcess("log buffer", "Trim oldest lines")) { return $false }
+
+    $trimChars = $Control.TextLength - $TrimToChars
+    if ($trimChars -le 0) { $trimChars = $Control.TextLength - $MaxChars }
+    if ($trimChars -le 0) { return $false }
+
+    $bufferText = $Control.Text
+    $lineBoundary = $bufferText.IndexOf("`n", $trimChars)
+    if ($lineBoundary -ge 0) { $trimChars = $lineBoundary + 1 }
+
+    $Control.Select(0, $trimChars)
+    $Control.SelectedText = ""
+    return $true
 }
 
 # Android package names only: letters, digits, dot, underscore, hyphen (no shell syntax).
@@ -818,25 +883,405 @@ function Get-InstallMultipleArgument {
     return $argumentString
 }
 
-# Dynamically parse the target device based on the active connection mode setting
-function Get-TargetDevice([bool]$IsWifiMode) {
-    $devicesOut = Invoke-AdbCommand "devices" -TimeoutSeconds 15
-    [string[]]$allLines = $devicesOut -split "`r?`n"
-    [string[]]$validDevices = $allLines | Where-Object { $_ -match "`tdevice$" }
+# Parse `ps -A` output into the PIDs belonging to a package (main process plus
+# `:suffix` subprocesses). NAME is the last column, PID the second column.
+function Get-ProcessIdFromPsOutput {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$PsOutput,
 
-    if ($IsWifiMode) {
-        $wifiDevs = @($validDevices | Where-Object { $_ -match $script:PATTERN_WIFI_DEVICE -or $_ -match $script:PATTERN_IP_PORT })
-        if ($wifiDevs.Count -gt 0) { return ($wifiDevs[0] -split "`t")[0].Trim() }
-    } else {
-        $usbDevs = @($validDevices | Where-Object { $_ -notmatch $script:PATTERN_WIFI_DEVICE -and $_ -notmatch $script:PATTERN_IP_PORT })
-        if ($usbDevs.Count -gt 0) { return ($usbDevs[0] -split "`t")[0].Trim() }
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$PackageName
+    )
+
+    $processIds = @()
+    if ([string]::IsNullOrWhiteSpace($PsOutput)) { return [string[]]@() }
+
+    foreach ($line in ($PsOutput -split "`r?`n")) {
+        $trimmedLine = $line.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmedLine)) { continue }
+        $parts = @($trimmedLine -split '\s+' | Where-Object { $_ -ne '' })
+        if ($parts.Count -lt 2) { continue }
+
+        $candidateId = $parts[1]
+        $processName = $parts[$parts.Count - 1]
+        if ($candidateId -notmatch '^\d+$') { continue }
+        if ($processName -eq $PackageName -or $processName.StartsWith("$PackageName`:")) {
+            if ($processIds -notcontains $candidateId) { $processIds += $candidateId }
+        }
     }
-    return ""
+    return [string[]]$processIds
 }
+
+# Extract the PID column from a default-format logcat line
+# ("MM-DD HH:MM:SS.mmm <pid> <tid> ..."), or $null when the line has none.
+function Get-LogcatLineProcessId {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$Line
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Line)) { return $null }
+    $pidMatch = [regex]::Match($Line, '^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+(\d+)\b')
+    if (-not $pidMatch.Success) { return $null }
+    return $pidMatch.Groups[1].Value
+}
+
+# Resolve a package's current PIDs on the device (`ps -A`, falling back to `pidof`).
+function Get-PackageProcessId {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$TargetDevice,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$PackageName
+    )
+
+    try {
+        $psResult = Invoke-AdbCommandEx -ArgumentString "-s `"$TargetDevice`" shell ps -A" -TimeoutSeconds 15
+        $processIds = @(Get-ProcessIdFromPsOutput -PsOutput $psResult.Output -PackageName $PackageName)
+        if ($processIds.Count -gt 0) { return [string[]]$processIds }
+
+        $pidofResult = Invoke-AdbCommandEx -ArgumentString "-s `"$TargetDevice`" shell pidof `"$PackageName`"" -TimeoutSeconds 15
+        $pidofIds = @($pidofResult.Output -split '\s+' | Where-Object { $_ -match '^\d+$' })
+        return [string[]]$pidofIds
+    } catch {
+        Write-Debug $_
+        return [string[]]@()
+    }
+}
+
+# =======================================================================================
+# ADB update check (Settings menu + throttled automatic check at startup)
+# The lookup itself is a self-contained scriptblock so it can run unchanged in a
+# background runspace: the UI never freezes waiting for Google's repository XML
+# (~390 KB), and a popup is shown only when a newer stable version exists.
+# =======================================================================================
+$script:AdbUpdateCheckInFlight = $null
+$script:AdbUpdateCheckTimer = $null
+$script:AdbUpdateStatePath = $null
+
+$script:AdbLatestVersionScriptBlock = {
+    try {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            if ([enum]::GetNames([Net.SecurityProtocolType]) -contains "Tls13") {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls13
+            }
+        } catch { Write-Debug $_ }
+
+        $response = Invoke-WebRequest -Uri "https://dl.google.com/android/repository/repository2-1.xml" -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+        [xml]$repository = $response.Content
+
+        $latestVersion = $null
+        $platformPackages = $repository.SelectNodes("//*[local-name()='remotePackage' and @path='platform-tools']")
+        foreach ($package in $platformPackages) {
+            $channelNode = $package.SelectSingleNode("./*[local-name()='channelRef']")
+            $channelRef = if ($null -ne $channelNode) { $channelNode.GetAttribute("ref") } else { "" }
+            # channel-0 is the stable channel; anything else is beta/dev/canary.
+            if (-not [string]::IsNullOrWhiteSpace($channelRef) -and $channelRef -ne "channel-0") { continue }
+
+            $candidate = $null
+            foreach ($urlNode in $package.SelectNodes(".//*[local-name()='url']")) {
+                $urlMatch = [regex]::Match($urlNode.InnerText.Trim(), 'platform-tools_r([0-9]+(?:\.[0-9]+)+)-win')
+                if ($urlMatch.Success) {
+                    $urlCandidate = $null
+                    if ([version]::TryParse($urlMatch.Groups[1].Value, [ref]$urlCandidate)) { $candidate = $urlCandidate }
+                    break
+                }
+            }
+            if ($null -eq $candidate) {
+                $revisionNode = $package.SelectSingleNode("./*[local-name()='revision']")
+                if ($null -ne $revisionNode) {
+                    $revisionCandidate = $null
+                    if ([version]::TryParse($revisionNode.InnerText.Trim(), [ref]$revisionCandidate)) { $candidate = $revisionCandidate }
+                }
+            }
+
+            if ($null -ne $candidate -and ($null -eq $latestVersion -or $candidate -gt $latestVersion)) {
+                $latestVersion = $candidate
+            }
+        }
+
+        if ($null -eq $latestVersion) { return $null }
+        return $latestVersion.ToString()
+    } catch {
+        return $null
+    }
+}
+
+# Installed platform-tools version parsed from `adb version` ("Version 37.0.3-...").
+function Get-LocalAdbVersion {
+    [CmdletBinding()]
+    [OutputType([System.Version])]
+    param()
+
+    try {
+        $versionResult = Invoke-AdbCommandEx -ArgumentString "version" -TimeoutSeconds 15
+        # `adb version` prints two lines: the client version first
+        # ("Android Debug Bridge version 1.0.41"), then the platform-tools
+        # revision ("Version 37.0.3-16887417") that matches the repository
+        # version. Prefer the standalone "Version ..." line.
+        if ($versionResult.Output -match '(?m)^Version\s+([0-9]+(?:\.[0-9]+)+)') {
+            return [version]$Matches[1]
+        }
+        if ($versionResult.Output -match 'version\s+([0-9]+(?:\.[0-9]+)+)') {
+            return [version]$Matches[1]
+        }
+    } catch {
+        Write-Debug $_
+    }
+    return $null
+}
+
+# Automatic checks are throttled: due when the state file is missing/corrupt or
+# the last completed check is at least $IntervalDays old.
+function Test-AdbUpdateCheckDue {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$StatePath,
+
+        [int]$IntervalDays = 7
+    )
+
+    if ([string]::IsNullOrWhiteSpace($StatePath)) { return $true }
+    if (-not (Test-Path $StatePath)) { return $true }
+
+    try {
+        $firstLine = (Get-Content -Path $StatePath -TotalCount 1 -ErrorAction Stop | Select-Object -First 1)
+        $lastCheck = [DateTimeOffset]::Parse($firstLine.Trim(), [System.Globalization.CultureInfo]::InvariantCulture)
+        return (([DateTimeOffset]::UtcNow - $lastCheck).TotalDays -ge $IntervalDays)
+    } catch {
+        Write-Debug $_
+        return $true
+    }
+}
+
+function Save-AdbUpdateCheckState {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$StatePath,
+
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$LatestVersion
+    )
+
+    if ([string]::IsNullOrWhiteSpace($StatePath)) { return }
+    if (-not $PSCmdlet.ShouldProcess($StatePath, "Save ADB update check state")) { return }
+
+    try {
+        $stateDirectory = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($StatePath))
+        if (-not (Test-Path $stateDirectory)) { New-Item -ItemType Directory -Path $stateDirectory -Force | Out-Null }
+        $stateLines = @([DateTime]::UtcNow.ToString("o"), [string]$LatestVersion)
+        Set-Content -Path $StatePath -Value $stateLines -Encoding Ascii -ErrorAction Stop
+    } catch {
+        Write-Debug $_
+    }
+}
+
+# Start a background ADB update check. Returns $false when nothing was started
+# (already running, local version unknown, or -WhatIf). Manual requests upgrade an
+# in-flight automatic check so the user still gets feedback when it completes.
+function Start-AdbUpdateCheck {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    [OutputType([bool])]
+    param([bool]$IsManual = $false)
+
+    if ($null -ne $script:AdbUpdateCheckInFlight) {
+        if ($IsManual) { $script:AdbUpdateCheckInFlight.IsManual = $true }
+        return $true
+    }
+
+    $localVersion = Get-LocalAdbVersion
+    if ($null -eq $localVersion) {
+        if ($IsManual) {
+            [void][System.Windows.Forms.MessageBox]::Show("Could not determine the installed ADB version. Please make sure adb.exe is available and try again.", "ADB Update Check", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        }
+        return $false
+    }
+
+    if (-not $PSCmdlet.ShouldProcess("Android Platform Tools repository", "Check for updates")) { return $false }
+
+    $runspacePowerShell = [PowerShell]::Create()
+    try {
+        [void]$runspacePowerShell.AddScript($script:AdbLatestVersionScriptBlock.ToString())
+        $asyncResult = $runspacePowerShell.BeginInvoke()
+    } catch {
+        Write-Debug $_
+        $runspacePowerShell.Dispose()
+        if ($IsManual) {
+            [void][System.Windows.Forms.MessageBox]::Show("Failed to start the update check: $($_.Exception.Message)", "ADB Update Check", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        }
+        return $false
+    }
+
+    $script:AdbUpdateCheckInFlight = [PSCustomObject]@{
+        PowerShell  = $runspacePowerShell
+        AsyncResult = $asyncResult
+        LocalVersion = $localVersion
+        IsManual     = $IsManual
+    }
+    return $true
+}
+
+# Poll helper for the UI timer: consumes the background result exactly once,
+# records the check state, and shows the update prompt only for a newer version.
+function Complete-AdbUpdateCheck {
+    [CmdletBinding()]
+    param()
+
+    $inFlight = $script:AdbUpdateCheckInFlight
+    if ($null -eq $inFlight) { return }
+    if (-not $inFlight.AsyncResult.IsCompleted) { return }
+
+    $localVersion = $inFlight.LocalVersion
+    $isManual = $inFlight.IsManual
+    $latestText = $null
+    try {
+        $outputs = @($inFlight.PowerShell.EndInvoke($inFlight.AsyncResult))
+        if ($outputs.Count -gt 0) { $latestText = [string]$outputs[0] }
+    } catch {
+        Write-Debug $_
+    } finally {
+        try { $inFlight.PowerShell.Dispose() } catch { Write-Debug $_ }
+        $script:AdbUpdateCheckInFlight = $null
+    }
+
+    Save-AdbUpdateCheckState -StatePath $script:AdbUpdateStatePath -LatestVersion $latestText
+
+    $latestVersion = $null
+    if (-not [string]::IsNullOrWhiteSpace($latestText)) {
+        [void][version]::TryParse($latestText.Trim(), [ref]$latestVersion)
+    }
+
+    if ($null -eq $latestVersion) {
+        if ($isManual) {
+            [void][System.Windows.Forms.MessageBox]::Show("Could not check for updates right now. Please check your internet connection and try again.", "ADB Update Check", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        } else {
+            Write-AppLog "ADB update check could not reach Google's repository (retry via Settings > Check for ADB Updates)."
+        }
+        return
+    }
+
+    if ($latestVersion -gt $localVersion) {
+        Write-AppLog "New Android Platform Tools version available: $latestVersion (installed: $localVersion)."
+        $updateChoice = [System.Windows.Forms.MessageBox]::Show("A new Android Platform Tools version is available.`n`nLatest version: $latestVersion`nYour version:      $localVersion`n`nOpen the official download page to update?", "ADB Update Available", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
+        if ($updateChoice -eq [System.Windows.Forms.DialogResult]::Yes) {
+            try { Start-Process "https://developer.android.com/tools/releases/platform-tools" | Out-Null } catch { Write-Debug $_ }
+        }
+    } elseif ($isManual) {
+        [void][System.Windows.Forms.MessageBox]::Show("You are using the latest Android Platform Tools version.`n`nVersion: $localVersion", "ADB Up to Date", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    } else {
+        Write-AppLog "ADB is up to date (version $localVersion)."
+    }
+}
+
+# Active source-connection mode: 'Automatic', 'Usb', or 'Wireless'.
+# Automatic is the fallback whenever no explicit mode is checked.
+function Get-ConnectionMode {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    if ($null -ne $menuAuto -and $menuAuto.Checked) { return 'Automatic' }
+    if ($null -ne $menuUsb -and $menuUsb.Checked) { return 'Usb' }
+    if ($null -ne $menuWifi -and $menuWifi.Checked) { return 'Wireless' }
+    return 'Automatic'
+}
+
+# Human-readable mode label for device-not-found messages.
+function Get-ConnectionModeText {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    switch (Get-ConnectionMode) {
+        'Usb' { return 'USB Cable' }
+        'Wireless' { return 'Wireless' }
+        default { return 'USB/Wireless' }
+    }
+}
+
+# Dynamically parse the target device based on the active connection mode setting.
+# Automatic mode tries USB Cable first, then Local Wi-Fi; when neither is listed yet
+# it runs one mDNS rediscovery pass (same wait as the manual Wi-Fi scan) and retries.
+function Get-TargetDevice {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$Mode
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Mode)) { $Mode = Get-ConnectionMode }
+
+    $selectDevice = {
+        param([string]$DevicesOutput, [string]$SelectedMode)
+
+        [string[]]$allLines = $DevicesOutput -split "`r?`n"
+        [string[]]$validDevices = $allLines | Where-Object { $_ -match "`tdevice$" }
+        $usbDevs = @($validDevices | Where-Object { $_ -notmatch $script:PATTERN_WIFI_DEVICE -and $_ -notmatch $script:PATTERN_IP_PORT })
+        $wifiDevs = @($validDevices | Where-Object { $_ -match $script:PATTERN_WIFI_DEVICE -or $_ -match $script:PATTERN_IP_PORT })
+
+        $selected = $null
+        switch ($SelectedMode) {
+            'Usb' { if ($usbDevs.Count -gt 0) { $selected = $usbDevs[0] } }
+            'Wireless' { if ($wifiDevs.Count -gt 0) { $selected = $wifiDevs[0] } }
+            default {
+                if ($usbDevs.Count -gt 0) { $selected = $usbDevs[0] }
+                elseif ($wifiDevs.Count -gt 0) { $selected = $wifiDevs[0] }
+            }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($selected)) { return '' }
+        return ($selected -split "`t")[0].Trim()
+    }
+
+    $devicesOut = Invoke-AdbCommand "devices" -TimeoutSeconds 15
+    $targetDevice = & $selectDevice $devicesOut $Mode
+
+    if ($Mode -eq 'Automatic' -and [string]::IsNullOrEmpty($targetDevice)) {
+        Invoke-AdbCommand "devices" -TimeoutSeconds 15 | Out-Null
+        Invoke-UiDelay -Milliseconds 5000
+        $devicesOut = Invoke-AdbCommand "devices" -TimeoutSeconds 15
+        $targetDevice = & $selectDevice $devicesOut $Mode
+    }
+
+    return $targetDevice
+}
+
+$menuAuto.Add_Click({
+    if (-not $menuAuto.Checked) {
+        $menuAuto.Checked = $true
+        $menuUsb.Checked = $false
+        $menuWifi.Checked = $false
+        Write-AppLog "--------------------------------"
+        Write-AppLog "Switched to Automatic mode (USB Cable first, then Local Wi-Fi)."
+    }
+})
 
 $menuUsb.Add_Click({
     if (-not $menuUsb.Checked) {
         $menuUsb.Checked = $true
+        $menuAuto.Checked = $false
         $menuWifi.Checked = $false
         Write-AppLog "--------------------------------"
         Write-AppLog "Switched to USB Cable mode."
@@ -855,12 +1300,13 @@ $menuWifi.Add_Click({
     Invoke-AdbCommand "devices" -TimeoutSeconds 15 | Out-Null
     Invoke-UiDelay -Milliseconds 5000
 
-    $targetDev = Get-TargetDevice $true
+    $targetDev = Get-TargetDevice -Mode 'Wireless'
     $autoDetected = -not [string]::IsNullOrEmpty($targetDev)
 
     $form.Cursor = [System.Windows.Forms.Cursors]::Default
 
     if ($autoDetected) {
+        $menuAuto.Checked = $false
         $menuUsb.Checked = $false
         $menuWifi.Checked = $true
         Write-AppLog "Success: Auto-detected wireless device -> $targetDev"
@@ -1043,12 +1489,13 @@ $menuWifi.Add_Click({
             Invoke-AdbCommand "devices" -TimeoutSeconds 15 | Out-Null
             Invoke-UiDelay -Milliseconds 5000
 
-            $retryDev = Get-TargetDevice $true
+            $retryDev = Get-TargetDevice -Mode 'Wireless'
             $retryDetected = -not [string]::IsNullOrEmpty($retryDev)
 
             $wifiForm.Cursor = [System.Windows.Forms.Cursors]::Default
 
             if ($retryDetected) {
+                $menuAuto.Checked = $false
                 $menuUsb.Checked = $false
                 $menuWifi.Checked = $true
                 Write-AppLog "Success: Auto-detected wireless device on retry -> $retryDev"
@@ -1077,6 +1524,7 @@ $menuWifi.Add_Click({
                     $form.Cursor = [System.Windows.Forms.Cursors]::Default
 
                     if ($connResult -match "connected" -or $connResult -match "already connected") {
+                        $menuAuto.Checked = $false
                         $menuUsb.Checked = $false
                         $menuWifi.Checked = $true
                         Write-AppLog "Success: Switched to Wireless mode manually."
@@ -1092,9 +1540,19 @@ $menuWifi.Add_Click({
     }
 })
 
+$menuCheckAdb.Add_Click({
+    Write-AppLog "Checking for Android Platform Tools updates..."
+    if (Start-AdbUpdateCheck -IsManual $true) {
+        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        if ($null -ne $script:AdbUpdateCheckTimer) { $script:AdbUpdateCheckTimer.Start() }
+    }
+})
+
+[void]$menuSource.DropDownItems.Add($menuAuto)
 [void]$menuSource.DropDownItems.Add($menuUsb)
 [void]$menuSource.DropDownItems.Add($menuWifi)
 [void]$menuSettings.DropDownItems.Add($menuSource)
+[void]$menuSettings.DropDownItems.Add($menuCheckAdb)
 
 $menuTools = New-Object System.Windows.Forms.ToolStripMenuItem("Tools")
 
@@ -1114,11 +1572,11 @@ $menuLogcat.Add_Click({
     }
 
     $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
-    $targetDev = Get-TargetDevice $menuWifi.Checked
+    $targetDev = Get-TargetDevice
     $form.Cursor = [System.Windows.Forms.Cursors]::Default
 
     if ([string]::IsNullOrEmpty($targetDev)) {
-        $modeStr = if ($menuWifi.Checked) { "Wireless" } else { "USB Cable" }
+        $modeStr = Get-ConnectionModeText
         [void][System.Windows.Forms.MessageBox]::Show("No active $modeStr device detected! Please connect your device or switch modes in the Settings menu.", "Device Not Found", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
         return
     }
@@ -1161,6 +1619,17 @@ $menuLogcat.Add_Click({
     $script:ttSearch = New-Object System.Windows.Forms.ToolTip
     $script:ttSearch.SetToolTip($script:txtSearchLog, "Type to search and highlight keywords in the log")
 
+    $script:lblLogcatPackage = New-Object System.Windows.Forms.Label
+    $script:lblLogcatPackage.Text = "Package:"
+    $script:lblLogcatPackage.AutoSize = $true
+    $script:lblLogcatPackage.Location = New-Object System.Drawing.Point(10, 58)
+
+    $script:txtLogcatPackage = New-Object System.Windows.Forms.TextBox
+    $script:txtLogcatPackage.AutoSize = $false
+    $script:txtLogcatPackage.Location = New-Object System.Drawing.Point(75, 53)
+    $script:txtLogcatPackage.Size = New-Object System.Drawing.Size(290, 25)
+    $script:ttSearch.SetToolTip($script:txtLogcatPackage, "Optional: only show logs from this package, e.g. com.facebook.katana (leave empty for all apps). Its PIDs are tracked automatically while capturing.")
+
     $script:btnStartLogcat = New-Object System.Windows.Forms.Button
     $script:btnStartLogcat.Text = "Start Capture"
     $script:btnStartLogcat.Location = New-Object System.Drawing.Point(540, 15)
@@ -1183,8 +1652,8 @@ $menuLogcat.Add_Click({
     $script:btnExportLogcat.Size = New-Object System.Drawing.Size(95, 25)
 
     $script:rtbLogs = New-Object System.Windows.Forms.RichTextBox
-    $script:rtbLogs.Location = New-Object System.Drawing.Point(10, 50)
-    $script:rtbLogs.Size = New-Object System.Drawing.Size(840, 395)
+    $script:rtbLogs.Location = New-Object System.Drawing.Point(10, 88)
+    $script:rtbLogs.Size = New-Object System.Drawing.Size(840, 357)
     $script:rtbLogs.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $script:rtbLogs.Font = New-Object System.Drawing.Font("Consolas", 9)
     $script:rtbLogs.ReadOnly = $true
@@ -1196,9 +1665,13 @@ $menuLogcat.Add_Click({
         $script:activeLogcatForm.ForeColor = [System.Drawing.Color]::White
         $script:chkCrash.ForeColor = [System.Drawing.Color]::White
         $script:lblSearch.ForeColor = [System.Drawing.Color]::White
+        $script:lblLogcatPackage.ForeColor = [System.Drawing.Color]::White
 
         $script:txtSearchLog.BackColor = [System.Drawing.Color]::FromArgb(45, 45, 48)
         $script:txtSearchLog.ForeColor = [System.Drawing.Color]::White
+
+        $script:txtLogcatPackage.BackColor = [System.Drawing.Color]::FromArgb(45, 45, 48)
+        $script:txtLogcatPackage.ForeColor = [System.Drawing.Color]::White
 
         $script:rtbLogs.BackColor = [System.Drawing.Color]::FromArgb(45, 45, 48)
         $script:rtbLogs.ForeColor = [System.Drawing.Color]::LightGray
@@ -1215,9 +1688,10 @@ $menuLogcat.Add_Click({
         }
     } else {
         $script:lblSearch.ForeColor = [System.Drawing.SystemColors]::ControlText
+        $script:lblLogcatPackage.ForeColor = [System.Drawing.SystemColors]::ControlText
     }
 
-    $script:activeLogcatForm.Controls.AddRange(@($script:cmbLevel, $script:chkCrash, $script:lblSearch, $script:txtSearchLog, $script:btnStartLogcat, $script:btnStopLogcat, $script:btnClearLogcat, $script:btnExportLogcat, $script:rtbLogs))
+    $script:activeLogcatForm.Controls.AddRange(@($script:cmbLevel, $script:chkCrash, $script:lblSearch, $script:txtSearchLog, $script:lblLogcatPackage, $script:txtLogcatPackage, $script:btnStartLogcat, $script:btnStopLogcat, $script:btnClearLogcat, $script:btnExportLogcat, $script:rtbLogs))
 
     # Add a typing delay timer so the search highlight doesn't freeze the app on large log buffers
     $script:searchDebounceTimer = New-Object System.Windows.Forms.Timer
@@ -1278,10 +1752,17 @@ $menuLogcat.Add_Click({
     })
 
     $script:btnStartLogcat.Add_Click({
+        $packageFilterInput = $script:txtLogcatPackage.Text.Trim()
+        if (-not [string]::IsNullOrWhiteSpace($packageFilterInput) -and -not (Test-PackageName -Name $packageFilterInput)) {
+            [void][System.Windows.Forms.MessageBox]::Show("Invalid package name '$packageFilterInput'. Use a plain package name (letters, digits, dot, underscore, hyphen only), or leave the field empty to show all apps.", "Warning", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            return
+        }
+
         $script:btnStartLogcat.Enabled = $false
         $script:cmbLevel.Enabled = $false
         $script:chkCrash.Enabled = $false
         $script:txtSearchLog.Enabled = $false
+        $script:txtLogcatPackage.Enabled = $false
 
         $script:rtbLogs.Clear()
         $script:rtbLogs.AppendText("Initializing ADB Logcat stream...`n")
@@ -1312,6 +1793,17 @@ $menuLogcat.Add_Click({
 
         Invoke-LogcatCleanup
 
+        $script:logcatPackageFilter = $packageFilterInput
+        $script:logcatFilterProcessIds = @()
+        if (-not [string]::IsNullOrWhiteSpace($script:logcatPackageFilter)) {
+            $script:logcatFilterProcessIds = @(Get-PackageProcessId -TargetDevice $script:logcatTargetDevice -PackageName $script:logcatPackageFilter)
+            if ($script:logcatFilterProcessIds.Count -gt 0) {
+                $script:rtbLogs.AppendText("Package filter: $($script:logcatPackageFilter) (PIDs: $($script:logcatFilterProcessIds -join ', '))`n")
+            } else {
+                $script:rtbLogs.AppendText("Package filter: $($script:logcatPackageFilter) is not running yet; its logs will appear once it starts (PID tracked automatically).`n")
+            }
+        }
+
         $tempGuid = [Guid]::NewGuid().ToString("N").Substring(0,8)
         $script:logFile = Join-Path ([System.IO.Path]::GetTempPath()) "adb_logcat_proxy_$tempGuid.log"
 
@@ -1333,19 +1825,56 @@ $menuLogcat.Add_Click({
 
                 $script:logTimer.Add_Tick({
                     if ($null -ne $script:logReader) {
+                        # Package filter: refresh the app's PID set about every 5 seconds
+                        # without blocking the UI thread or re-entering this tick handler.
+                        # The ps snapshot runs as a detached process polled on later ticks.
+                        if (-not [string]::IsNullOrWhiteSpace($script:logcatPackageFilter)) {
+                            $script:logcatTickCount++
+                            if ($null -ne $script:pidRefreshProcess) {
+                                if ($script:pidRefreshProcess.HasExited) {
+                                    try {
+                                        $psOutput = [string](Get-Content $script:pidRefreshFile -Raw -ErrorAction SilentlyContinue)
+                                        $script:logcatFilterProcessIds = @(Get-ProcessIdFromPsOutput -PsOutput $psOutput -PackageName $script:logcatPackageFilter)
+                                    } catch { Write-Debug $_ }
+                                    try { $script:pidRefreshProcess.Dispose() } catch { Write-Debug $_ }
+                                    $script:pidRefreshProcess = $null
+                                    if (-not [string]::IsNullOrWhiteSpace($script:pidRefreshFile)) {
+                                        Remove-Item $script:pidRefreshFile -Force -ErrorAction SilentlyContinue
+                                        $script:pidRefreshFile = ""
+                                    }
+                                }
+                            } elseif (($script:logcatTickCount % 25) -eq 0) {
+                                $script:pidRefreshFile = Join-Path ([System.IO.Path]::GetTempPath()) "adb_ps_$([Guid]::NewGuid().ToString('N').Substring(0,8)).tmp"
+                                try {
+                                    $script:pidRefreshProcess = Start-Process -FilePath "adb.exe" -ArgumentList @("-s", $script:logcatTargetDevice, "shell", "ps", "-A") -RedirectStandardOutput $script:pidRefreshFile -WindowStyle Hidden -PassThru -ErrorAction Stop
+                                } catch {
+                                    Write-Debug $_
+                                    $script:pidRefreshProcess = $null
+                                }
+                            }
+                        }
+
                         $newLogs = New-Object System.Text.StringBuilder
                         $readCount = 0
 
                         while (($line = $script:logReader.ReadLine()) -ne $null -and $readCount -lt 2000) {
                             $cleanLine = $line.Replace("`0", "")
+
+                            if (-not [string]::IsNullOrWhiteSpace($script:logcatPackageFilter)) {
+                                $lineProcessId = Get-LogcatLineProcessId -Line $cleanLine
+                                if ($null -eq $lineProcessId -or $script:logcatFilterProcessIds -notcontains $lineProcessId) {
+                                    $readCount++
+                                    continue
+                                }
+                            }
+
                             [void]$newLogs.AppendLine($cleanLine)
                             $readCount++
                         }
 
                         if ($newLogs.Length -gt 0) {
-                            if ($script:rtbLogs.TextLength -gt 500000) {
-                                $script:rtbLogs.Clear()
-                                $script:rtbLogs.AppendText("--- BUFFER CLEARED TO PREVENT MEMORY OVERLOAD ---`n")
+                            if (Remove-ExcessBufferText -Control $script:rtbLogs -MaxChars $script:LogcatMaxBufferChars -TrimToChars $script:LogcatTrimBufferChars) {
+                                [void]$newLogs.Insert(0, "--- LOG BUFFER TRIMMED (OLDEST LINES REMOVED) ---`n")
                             }
 
                             $script:rtbLogs.SuspendLayout()
@@ -1392,6 +1921,7 @@ $menuLogcat.Add_Click({
                 $script:cmbLevel.Enabled = $true
                 $script:chkCrash.Enabled = $true
                 $script:txtSearchLog.Enabled = $true
+                $script:txtLogcatPackage.Enabled = $true
             }
         } catch {
             $script:rtbLogs.AppendText("`nError starting adb process: $_")
@@ -1399,6 +1929,7 @@ $menuLogcat.Add_Click({
             $script:cmbLevel.Enabled = $true
             $script:chkCrash.Enabled = $true
             $script:txtSearchLog.Enabled = $true
+            $script:txtLogcatPackage.Enabled = $true
         }
     })
 
@@ -1413,6 +1944,7 @@ $menuLogcat.Add_Click({
         $script:btnStartLogcat.Enabled = $true
         $script:cmbLevel.Enabled = $true
         $script:chkCrash.Enabled = $true
+        $script:txtLogcatPackage.Enabled = $true
         $script:btnStopLogcat.Enabled = $false
     })
 
@@ -1464,6 +1996,8 @@ $menuLogcat.Add_Click({
         $script:chkCrash = $null
         $script:lblSearch = $null
         $script:txtSearchLog = $null
+        $script:lblLogcatPackage = $null
+        $script:txtLogcatPackage = $null
         $script:btnStartLogcat = $null
         $script:btnStopLogcat = $null
         $script:btnClearLogcat = $null
@@ -1485,11 +2019,11 @@ $menuLogcat.Add_Click({
 $menuPullApp = New-Object System.Windows.Forms.ToolStripMenuItem("Pull Apps")
 $menuPullApp.Add_Click({
     $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
-    $targetDev = Get-TargetDevice $menuWifi.Checked
+    $targetDev = Get-TargetDevice
     $form.Cursor = [System.Windows.Forms.Cursors]::Default
 
     if ([string]::IsNullOrEmpty($targetDev)) {
-        $modeStr = if ($menuWifi.Checked) { "Wireless" } else { "USB Cable" }
+        $modeStr = Get-ConnectionModeText
         [void][System.Windows.Forms.MessageBox]::Show("No active $modeStr device detected! Please connect your device or switch modes in the Settings menu.", "Device Not Found", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
         return
     }
@@ -1941,6 +2475,7 @@ if (-not (Test-Path $cfgFolder)) {
 }
 
 $cfgPath = Join-Path $cfgFolder "custom_source.txt"
+$script:AdbUpdateStatePath = Join-Path $cfgFolder "adb_update_check.txt"
 
 $txtCustomSource = New-Object System.Windows.Forms.TextBox
 $txtCustomSource.Location = New-Object System.Drawing.Point(340,19)
@@ -2104,9 +2639,13 @@ function Invoke-AppTheme([bool]$IsDark) {
             $script:activeLogcatForm.ForeColor = [System.Drawing.Color]::White
             $script:chkCrash.ForeColor = [System.Drawing.Color]::White
             $script:lblSearch.ForeColor = [System.Drawing.Color]::White
+            $script:lblLogcatPackage.ForeColor = [System.Drawing.Color]::White
 
             $script:txtSearchLog.BackColor = [System.Drawing.Color]::FromArgb(45, 45, 48)
             $script:txtSearchLog.ForeColor = [System.Drawing.Color]::White
+
+            $script:txtLogcatPackage.BackColor = [System.Drawing.Color]::FromArgb(45, 45, 48)
+            $script:txtLogcatPackage.ForeColor = [System.Drawing.Color]::White
 
             $script:rtbLogs.BackColor = [System.Drawing.Color]::FromArgb(45, 45, 48)
             $script:rtbLogs.ForeColor = [System.Drawing.Color]::LightGray
@@ -2126,9 +2665,13 @@ function Invoke-AppTheme([bool]$IsDark) {
             $script:activeLogcatForm.ForeColor = [System.Drawing.SystemColors]::ControlText
             $script:chkCrash.ForeColor = [System.Drawing.SystemColors]::ControlText
             $script:lblSearch.ForeColor = [System.Drawing.SystemColors]::ControlText
+            $script:lblLogcatPackage.ForeColor = [System.Drawing.SystemColors]::ControlText
 
             $script:txtSearchLog.BackColor = [System.Drawing.SystemColors]::Window
             $script:txtSearchLog.ForeColor = [System.Drawing.SystemColors]::WindowText
+
+            $script:txtLogcatPackage.BackColor = [System.Drawing.SystemColors]::Window
+            $script:txtLogcatPackage.ForeColor = [System.Drawing.SystemColors]::WindowText
 
             $script:rtbLogs.BackColor = [System.Drawing.SystemColors]::Window
             $script:rtbLogs.ForeColor = [System.Drawing.SystemColors]::WindowText
@@ -2180,9 +2723,8 @@ Import-ApkList
 
 function Write-AppLog($text) {
     if ($null -ne $text -and $text.Trim() -ne "") {
-        if ($log.TextLength -gt 100000) {
-            $log.Clear()
-            $log.AppendText("--- LOG BUFFER CLEARED TO PREVENT MEMORY OVERLOAD ---`r`n")
+        if (Remove-ExcessBufferText -Control $log -MaxChars $script:MainLogMaxChars -TrimToChars $script:MainLogTrimToChars) {
+            $log.AppendText("--- LOG BUFFER TRIMMED (OLDEST LINES REMOVED) ---`r`n")
         }
         $log.AppendText($text.Trim() + "`r`n")
         $log.SelectionStart = $log.Text.Length
@@ -2488,9 +3030,9 @@ $btnUninstall.Add_Click({
         $grpUninstMode.Enabled = $false
 
         try {
-            $targetDev = Get-TargetDevice $menuWifi.Checked
+            $targetDev = Get-TargetDevice
             if ([string]::IsNullOrEmpty($targetDev)) {
-                $modeStr = if ($menuWifi.Checked) { "Wireless" } else { "USB Cable" }
+                $modeStr = Get-ConnectionModeText
                 [void][System.Windows.Forms.MessageBox]::Show("No active $modeStr device detected! Please connect your device to export the package list.", "Device Not Found", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
                 return
             }
@@ -2597,10 +3139,10 @@ $btnUninstall.Add_Click({
                 Write-AppLog "--------------------------------"
                 Write-AppLog "Initializing ADB daemon and scanning for devices..."
 
-                $targetDev = Get-TargetDevice $menuWifi.Checked
+                $targetDev = Get-TargetDevice
 
                 if ([string]::IsNullOrEmpty($targetDev)) {
-                    $modeStr = if ($menuWifi.Checked) { "Wireless" } else { "USB Cable" }
+                    $modeStr = Get-ConnectionModeText
                     Write-AppLog "Error: No active $modeStr device found."
                     [void][System.Windows.Forms.MessageBox]::Show("No active $modeStr device detected! Please check your connection or switch the Source Connection in the Settings menu.", "Device Not Found", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
 
@@ -2703,10 +3245,10 @@ $btnInstall.Add_Click({
         Write-AppLog "--------------------------------"
         Write-AppLog "Initializing ADB daemon and scanning for devices..."
 
-        $targetDev = Get-TargetDevice $menuWifi.Checked
+        $targetDev = Get-TargetDevice
 
         if ([string]::IsNullOrEmpty($targetDev)) {
-            $modeStr = if ($menuWifi.Checked) { "Wireless" } else { "USB Cable" }
+            $modeStr = Get-ConnectionModeText
             Write-AppLog "Error: No active $modeStr device found."
             [void][System.Windows.Forms.MessageBox]::Show("No active $modeStr device detected! Please check your connection or switch the Source Connection in the Settings menu.", "Device Not Found", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
 
@@ -2949,9 +3491,35 @@ $form.Add_FormClosing({
     }
 })
 
+# Background ADB update check plumbing: a 500 ms UI timer polls the runspace
+# started by Start-AdbUpdateCheck (manual menu click or the throttled startup
+# check below), so neither path ever blocks the interface on the network.
+$script:AdbUpdateCheckTimer = New-Object System.Windows.Forms.Timer
+$script:AdbUpdateCheckTimer.Interval = 500
+$script:AdbUpdateCheckTimer.Add_Tick({
+    Complete-AdbUpdateCheck
+    if ($null -eq $script:AdbUpdateCheckInFlight) {
+        $script:AdbUpdateCheckTimer.Stop()
+        $form.Cursor = [System.Windows.Forms.Cursors]::Default
+    }
+})
+
+$form.Add_Shown({
+    if (Test-AdbUpdateCheckDue -StatePath $script:AdbUpdateStatePath -IntervalDays 7) {
+        if (Start-AdbUpdateCheck) {
+            $script:AdbUpdateCheckTimer.Start()
+        }
+    }
+})
+
 try {
     [void]$form.ShowDialog()
 } finally {
+    $script:AdbUpdateCheckTimer.Stop()
+    if ($null -ne $script:AdbUpdateCheckInFlight) {
+        try { $script:AdbUpdateCheckInFlight.PowerShell.Dispose() } catch { Write-Debug $_ }
+        $script:AdbUpdateCheckInFlight = $null
+    }
     Stop-AdbServer
     Stop-AuditTranscript
     $form.Dispose()

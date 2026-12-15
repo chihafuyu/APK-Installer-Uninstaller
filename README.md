@@ -19,9 +19,9 @@ This tool gives you a clean graphical interface for common ADB operations—like
 ## ✨ Features
 
 * **Graphical Interface:** A WinForms-based GUI that handles ADB operations in the background, keeping the interface completely responsive.
-* **Logcat Viewer:** Real-time log monitoring with standard level filtering (Verbose, Debug, Info, Warning, Error, Fatal) and a dedicated App Crash Detection mode (`AndroidRuntime:E`). Logs can be quickly exported to a text file.
+* **Logcat Viewer:** Real-time log monitoring with standard level filtering (Verbose, Debug, Info, Warning, Error, Fatal) and a dedicated App Crash Detection mode (`AndroidRuntime:E`). Logs can be quickly exported to a text file. The buffers are wide rolling windows (oldest lines trimmed at the cap instead of wiping everything), and the optional **Package** field shows only logs from one app (e.g. `com.facebook.katana`) — its PIDs are tracked automatically while capturing, even across app restarts.
 * **Wireless Debugging:** Connects to Android 11+ devices via mDNS over local Wi-Fi. It includes a manual IP fallback and a secure pairing dialog for unauthenticated devices.
-* **Device Targeting:** Automatically routes commands to the correct device based on your active connection mode (USB or Wireless).
+* **Device Targeting:** The Source Connection menu offers **Automatic** (default: USB Cable first, then Local Wi-Fi, with an mDNS rediscovery pass when neither is listed yet), **USB Cable**, and **Wireless (Local Wi-Fi)**. Commands are routed to the correct device based on the selected mode.
 * **Batch Installation:** Install multiple `.apk` files sequentially. It uses temporary GUID proxy filenames to prevent Android shell syntax errors when installing files with spaces or special characters.
 * **App Extractor (Pull Apps):** Extract installed apps or games directly from your device to your PC!
   * **Automatic Bundling:** If an app is a split-APK, it will automatically zip all parts into a clean `.apks` file.
@@ -70,6 +70,7 @@ This tool gives you a clean graphical interface for common ADB operations—like
   (For other devices, just look for a built-in app named "App Market" or similar, find its package ID, and drop it into the Custom field!)
 
 * **Dark Mode:** Built-in toggle for a dark theme interface.
+* **ADB Update Check:** **Settings > Check for ADB Updates** checks Google's repository for a newer stable Android Platform Tools version. An automatic check also runs on startup at most once a week (in the background, without freezing the UI) and only pops up when a newer version is actually available.
 * **Process Management:** Automatically terminates the ADB daemon after tasks are completed to allow safe USB ejection. Cleans up temporary proxy files and background processes when closed to ensure zero memory leaks.
 * **Bundle Support:** Natively process and install `.apk`, `.apkm`, `.xapk`, `.apks`, and raw `.zip` files! It automatically extracts them in the background, pushes the split packages via `install-multiple` adb command, and even auto-pushes OBB data if detected. The base APK may be named `base.apk` or suffixed (e.g. `base-487-lspatched.apk` from LSPatch-style bundles). Already-extracted bundle **folders** can be dragged in as-is, and split APKs from the same folder checked together are installed as one set. If a device rejects a universal bundle containing every ABI/density split, the tool automatically retries with only the splits matching your device.
 
