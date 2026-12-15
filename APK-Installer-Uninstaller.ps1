@@ -79,118 +79,144 @@ function Expand-SafeArchive {
     }
 }
 
+# Download, security-validate, and install Android Platform Tools into the
+# per-user platform-tools folder (added to the User PATH, no administrator
+# rights needed). Shared by the first-run bootstrap below and by the ADB
+# update check, so updates install in-app instead of sending users to a browser.
+# Throws on failure; returns $true only after the binaries and PATH are in place.
+function Install-PlatformToolsPackage {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    [OutputType([bool])]
+    param(
+        [string]$DownloadUrl = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip",
+
+        [string]$PlatformToolsDir = (Join-Path (Join-Path $env:LOCALAPPDATA "Android") "platform-tools")
+    )
+
+    if (-not $PSCmdlet.ShouldProcess($DownloadUrl, "Download and install Android Platform Tools")) { return $false }
+
+    $progressForm = New-Object System.Windows.Forms.Form
+    $progressForm.Text = "Installation Process"
+    $progressForm.Size = New-Object System.Drawing.Size(350, 120)
+    $progressForm.StartPosition = "CenterScreen"
+    $progressForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $progressForm.ControlBox = $false
+
+    $progressLabel = New-Object System.Windows.Forms.Label
+    $progressLabel.Text = "Downloading Android Platform Tools...`nPlease wait, this may take a minute."
+    $progressLabel.Location = New-Object System.Drawing.Point(20, 25)
+    $progressLabel.AutoSize = $true
+    $progressForm.Controls.Add($progressLabel)
+
+    $progressForm.Show()
+    [System.Windows.Forms.Application]::DoEvents()
+
+    $quarantineDir = $null
+    $zipPath = $null
+    try {
+        # Enforce TLS 1.2 and safely bump it up to TLS 1.3 if the host OS supports it
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        if ([enum]::GetNames([Net.SecurityProtocolType]) -contains "Tls13") {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls13
+        }
+
+        $zipPath = Join-Path $env:TEMP ("platform-tools_" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + ".zip")
+        Invoke-WebRequest -Uri $DownloadUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
+
+        # Extract to a temporary quarantine directory first. Expand-SafeArchive
+        # enforces the entry-count (5000) and size (200 MB) caps and blocks
+        # path-traversal entries before anything is written to disk.
+        $quarantineDir = Join-Path $env:TEMP "adb_quarantine_$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+        if (Test-Path $quarantineDir) { Remove-Item $quarantineDir -Recurse -Force -ErrorAction SilentlyContinue }
+        New-Item -ItemType Directory -Path $quarantineDir -Force | Out-Null
+
+        $null = Expand-SafeArchive -ArchivePath $zipPath -DestinationPath $quarantineDir -MaxEntries 5000 -MaxUncompressedSizeMB 200
+
+        # Authenticode Digital Signature Validation
+        $extractedAdb = Join-Path $quarantineDir "platform-tools\adb.exe"
+        if (Test-Path $extractedAdb) {
+            $sig = Get-AuthenticodeSignature $extractedAdb
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch "Google") {
+                throw "Security Exception: Downloaded adb.exe failed digital signature validation. It may be corrupted or compromised."
+            }
+        } else {
+            throw "Archive structure invalid. adb.exe not found."
+        }
+
+        # Stop a running ADB server first so its adb.exe image is not locked
+        # while the binaries are overwritten (matters for in-app updates).
+        try {
+            $existingAdb = Get-Command "adb.exe" -ErrorAction SilentlyContinue
+            if ($null -ne $existingAdb) {
+                Start-Process -FilePath $existingAdb.Source -ArgumentList "kill-server" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+                Start-Sleep -Milliseconds 500
+            }
+        } catch { Write-Debug $_ }
+
+        # Validated. Safe to move files into the permanent directory.
+        if (-not (Test-Path $PlatformToolsDir)) { New-Item -ItemType Directory -Path $PlatformToolsDir -Force | Out-Null }
+        Copy-Item -Path (Join-Path $quarantineDir "platform-tools\*") -Destination $PlatformToolsDir -Recurse -Force
+
+        # Safely inject the new directory into the user's environment PATH variable
+        if (Test-Path (Join-Path $PlatformToolsDir "adb.exe")) {
+            $originalUserPath = [Environment]::GetEnvironmentVariable("PATH", "User")
+            $originalEnvPath = $env:PATH
+
+            try {
+                if ([string]::IsNullOrWhiteSpace($originalUserPath)) {
+                    $newPath = $PlatformToolsDir
+                } elseif ($originalUserPath -notmatch [regex]::Escape($PlatformToolsDir)) {
+                    $newPath = $originalUserPath.TrimEnd(';') + ";$PlatformToolsDir"
+                } else {
+                    $newPath = $originalUserPath
+                }
+                if ($newPath -ne $originalUserPath) {
+                    [Environment]::SetEnvironmentVariable("PATH", $newPath, "User")
+                }
+
+                # Always fix the current process PATH too: it can be stale even
+                # when the persisted User PATH already contains the folder.
+                if ([string]::IsNullOrEmpty($env:PATH)) {
+                    $env:PATH = $PlatformToolsDir
+                } elseif ($env:PATH -notmatch [regex]::Escape($PlatformToolsDir)) {
+                    $env:PATH = $env:PATH.TrimEnd(';') + ";$PlatformToolsDir"
+                }
+            } catch {
+                # Execute a graceful rollback if the PATH injection fails
+                [Environment]::SetEnvironmentVariable("PATH", $originalUserPath, "User")
+                $env:PATH = $originalEnvPath
+                throw "Failed to safely update PATH variable. Rolled back."
+            }
+        } else {
+            throw "Failed to copy adb.exe to the destination folder."
+        }
+
+        return $true
+    } finally {
+        if (-not [string]::IsNullOrWhiteSpace($quarantineDir) -and (Test-Path $quarantineDir)) {
+            Remove-Item $quarantineDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if (-not [string]::IsNullOrWhiteSpace($zipPath) -and (Test-Path $zipPath)) {
+            Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+        }
+        try {
+            $progressForm.Close()
+            $progressForm.Dispose()
+        } catch { Write-Debug $_ }
+    }
+}
+
 # Verify ADB presence. Prompt the user for an automated download if it's missing.
 $adbExists = Get-Command "adb.exe" -ErrorAction SilentlyContinue
 if (-not $adbExists) {
     $msgResult = [System.Windows.Forms.MessageBox]::Show("The 'adb.exe' binary was not found in the system PATH.`n`nWould you like this tool to automatically download Android Platform Tools from Google and configure it for you?", "ADB Not Found", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
 
     if ($msgResult -eq [System.Windows.Forms.DialogResult]::Yes) {
-        $dlForm = New-Object System.Windows.Forms.Form
-        $dlForm.Text = "Installation Process"
-        $dlForm.Size = New-Object System.Drawing.Size(350, 120)
-        $dlForm.StartPosition = "CenterScreen"
-        $dlForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
-        $dlForm.ControlBox = $false
-
-        $dlLabel = New-Object System.Windows.Forms.Label
-        $dlLabel.Text = "Downloading Android Platform Tools...`nPlease wait, this may take a minute."
-        $dlLabel.Location = New-Object System.Drawing.Point(20, 25)
-        $dlLabel.AutoSize = $true
-        $dlForm.Controls.Add($dlLabel)
-
-        $dlForm.Show()
-        [System.Windows.Forms.Application]::DoEvents()
-
-        $quarantineDir = $null
-        $zipPath = $null
         try {
-            $installDir = Join-Path $env:LOCALAPPDATA "Android"
-            $platformToolsDir = Join-Path $installDir "platform-tools"
-            $zipPath = Join-Path $env:TEMP "platform-tools.zip"
-            $url = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
-
-            # Enforce TLS 1.2 and safely bump it up to TLS 1.3 if the host OS supports it
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            if ([enum]::GetNames([Net.SecurityProtocolType]) -contains "Tls13") {
-                [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls13
-            }
-
-            Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
-
-            # Extract the package to a temporary quarantine directory first.
-            # Expand-SafeArchive enforces the entry-count (5000) and size (200 MB) caps
-            # and blocks path-traversal entries before anything is written to disk.
-            $quarantineDir = Join-Path $env:TEMP "adb_quarantine_$([Guid]::NewGuid().ToString('N').Substring(0,8))"
-            if (Test-Path $quarantineDir) { Remove-Item $quarantineDir -Recurse -Force -ErrorAction SilentlyContinue }
-            New-Item -ItemType Directory -Path $quarantineDir -Force | Out-Null
-
-            $null = Expand-SafeArchive -ArchivePath $zipPath -DestinationPath $quarantineDir -MaxEntries 5000 -MaxUncompressedSizeMB 200
-
-            # Authenticode Digital Signature Validation
-            $extractedAdb = Join-Path $quarantineDir "platform-tools\adb.exe"
-            if (Test-Path $extractedAdb) {
-                $sig = Get-AuthenticodeSignature $extractedAdb
-                if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch "Google") {
-                    throw "Security Exception: Downloaded adb.exe failed digital signature validation. It may be corrupted or compromised."
-                }
-            } else {
-                throw "Archive structure invalid. adb.exe not found."
-            }
-
-            # Validated. Safe to move files into the permanent directory.
-            if (-not (Test-Path $platformToolsDir)) { New-Item -ItemType Directory -Path $platformToolsDir -Force | Out-Null }
-            Copy-Item -Path (Join-Path $quarantineDir "platform-tools\*") -Destination $platformToolsDir -Recurse -Force
-            Remove-Item $quarantineDir -Recurse -Force -ErrorAction SilentlyContinue
-
-            # Safely inject the new directory into the user's environment PATH variable
-            if (Test-Path (Join-Path $platformToolsDir "adb.exe")) {
-                $originalUserPath = [Environment]::GetEnvironmentVariable("PATH", "User")
-                $originalEnvPath = $env:PATH
-
-                try {
-                    if ([string]::IsNullOrWhiteSpace($originalUserPath)) {
-                        $newPath = $platformToolsDir
-                    } elseif ($originalUserPath -notmatch [regex]::Escape($platformToolsDir)) {
-                        $newPath = $originalUserPath.TrimEnd(';') + ";$platformToolsDir"
-                    } else {
-                        $newPath = $originalUserPath
-                    }
-                    if ($newPath -ne $originalUserPath) {
-                        [Environment]::SetEnvironmentVariable("PATH", $newPath, "User")
-                    }
-
-                    # Always fix the current process PATH too: it can be stale even
-                    # when the persisted User PATH already contains the folder.
-                    if ([string]::IsNullOrEmpty($env:PATH)) {
-                        $env:PATH = $platformToolsDir
-                    } elseif ($env:PATH -notmatch [regex]::Escape($platformToolsDir)) {
-                        $env:PATH = $env:PATH.TrimEnd(';') + ";$platformToolsDir"
-                    }
-                } catch {
-                    # Execute a graceful rollback if the PATH injection fails
-                    [Environment]::SetEnvironmentVariable("PATH", $originalUserPath, "User")
-                    $env:PATH = $originalEnvPath
-                    throw "Failed to safely update PATH variable. Rolled back."
-                }
-            } else {
-                throw "Failed to copy adb.exe to the destination folder."
-            }
-
-            Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-            $dlForm.Close()
-            $dlForm.Dispose()
+            $installed = Install-PlatformToolsPackage
+            if (-not $installed) { throw "Android Platform Tools installation did not complete." }
             [void][System.Windows.Forms.MessageBox]::Show("Android Platform Tools successfully installed and securely validated! The application will now start.", "Installation Success", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         } catch {
-            if (-not [string]::IsNullOrEmpty($quarantineDir) -and (Test-Path $quarantineDir)) {
-                Remove-Item $quarantineDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            if (-not [string]::IsNullOrEmpty($zipPath) -and (Test-Path $zipPath)) {
-                Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-            }
-            try {
-                $dlForm.Close()
-                $dlForm.Dispose()
-            } catch { Write-Debug $_ }
             [void][System.Windows.Forms.MessageBox]::Show("Failed to download or install ADB: $($_.Exception.Message)`n`nPlease try again or install it manually.", "Security / Download Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
             Stop-AuditTranscript
             exit
@@ -967,7 +993,8 @@ function Get-PackageProcessId {
 # The lookup itself is a self-contained scriptblock so it can run unchanged in a
 # background runspace: the UI never freezes waiting for Google's repository XML
 # (~390 KB). Stable (channel-0) and overall (incl. canary) versions are reported
-# separately as "stable|overall" so pre-release builds are labelled as such.
+# separately as "stable|overall|stableArchive|overallArchive" so pre-release
+# builds are labelled as such and can be downloaded by their exact archive name.
 # =======================================================================================
 $script:AdbUpdateCheckInFlight = $null
 $script:AdbUpdateCheckTimer = $null
@@ -987,6 +1014,8 @@ $script:AdbLatestVersionScriptBlock = {
 
         $stableVersion = $null
         $overallVersion = $null
+        $stableArchiveFile = ""
+        $overallArchiveFile = ""
         $platformPackages = $repository.SelectNodes("//*[local-name()='remotePackage' and @path='platform-tools']")
         foreach ($package in $platformPackages) {
             $channelNode = $package.SelectSingleNode("./*[local-name()='channelRef']")
@@ -996,11 +1025,16 @@ $script:AdbLatestVersionScriptBlock = {
             $isStablePackage = ([string]::IsNullOrWhiteSpace($channelRef) -or $channelRef -eq "channel-0")
 
             $candidate = $null
+            $candidateFile = ""
             foreach ($urlNode in $package.SelectNodes(".//*[local-name()='url']")) {
-                $urlMatch = [regex]::Match($urlNode.InnerText.Trim(), 'platform-tools_r([0-9]+(?:\.[0-9]+)+)-win')
+                $archiveName = $urlNode.InnerText.Trim()
+                $urlMatch = [regex]::Match($archiveName, '^platform-tools_r([0-9]+(?:\.[0-9]+)+)-win\.zip$')
                 if ($urlMatch.Success) {
                     $urlCandidate = $null
-                    if ([version]::TryParse($urlMatch.Groups[1].Value, [ref]$urlCandidate)) { $candidate = $urlCandidate }
+                    if ([version]::TryParse($urlMatch.Groups[1].Value, [ref]$urlCandidate)) {
+                        $candidate = $urlCandidate
+                        $candidateFile = $archiveName
+                    }
                     break
                 }
             }
@@ -1013,15 +1047,21 @@ $script:AdbLatestVersionScriptBlock = {
             }
 
             if ($null -ne $candidate) {
-                if ($null -eq $overallVersion -or $candidate -gt $overallVersion) { $overallVersion = $candidate }
-                if ($isStablePackage -and ($null -eq $stableVersion -or $candidate -gt $stableVersion)) { $stableVersion = $candidate }
+                if ($null -eq $overallVersion -or $candidate -gt $overallVersion) {
+                    $overallVersion = $candidate
+                    $overallArchiveFile = $candidateFile
+                }
+                if ($isStablePackage -and ($null -eq $stableVersion -or $candidate -gt $stableVersion)) {
+                    $stableVersion = $candidate
+                    $stableArchiveFile = $candidateFile
+                }
             }
         }
 
         if ($null -eq $stableVersion -and $null -eq $overallVersion) { return $null }
         $stableText = if ($null -ne $stableVersion) { $stableVersion.ToString() } else { "" }
         $overallText = if ($null -ne $overallVersion) { $overallVersion.ToString() } else { "" }
-        return "$stableText|$overallText"
+        return "$stableText|$overallText|$stableArchiveFile|$overallArchiveFile"
     } catch {
         return $null
     }
@@ -1103,8 +1143,10 @@ function Save-AdbUpdateCheckState {
 }
 
 # Classify an update-check result against the installed version. $LatestText is
-# the background scriptblock output ("stable|overall", either side may be empty);
-# a bare version string is also accepted and treated as both stable and overall.
+# the background scriptblock output ("stable|overall|stableArchive|overallArchive",
+# version sides may be empty); a bare version string is also accepted and treated
+# as both stable and overall. Archive file names come from the repository feed so
+# the exact versioned download URL can be built for in-app installation.
 function Get-AdbUpdateDecision {
     [CmdletBinding()]
     param(
@@ -1118,6 +1160,8 @@ function Get-AdbUpdateDecision {
 
     $stableVersion = $null
     $overallVersion = $null
+    $stableArchiveFile = ""
+    $overallArchiveFile = ""
     if (-not [string]::IsNullOrWhiteSpace($LatestText)) {
         $parts = $LatestText.Trim() -split '\|'
         if ($parts.Count -ge 1 -and -not [string]::IsNullOrWhiteSpace($parts[0])) {
@@ -1126,10 +1170,18 @@ function Get-AdbUpdateDecision {
         if ($parts.Count -ge 2 -and -not [string]::IsNullOrWhiteSpace($parts[1])) {
             [void][version]::TryParse($parts[1].Trim(), [ref]$overallVersion)
         }
+        if ($parts.Count -ge 3) { $stableArchiveFile = $parts[2].Trim() }
+        if ($parts.Count -ge 4) { $overallArchiveFile = $parts[3].Trim() }
     }
     $stableWasReported = ($null -ne $stableVersion)
     if ($null -eq $overallVersion) { $overallVersion = $stableVersion }
     if ($null -eq $stableVersion) { $stableVersion = $overallVersion }
+    if ([string]::IsNullOrWhiteSpace($stableArchiveFile) -and $null -ne $stableVersion) {
+        $stableArchiveFile = "platform-tools_r$stableVersion-win.zip"
+    }
+    if ([string]::IsNullOrWhiteSpace($overallArchiveFile) -and $null -ne $overallVersion) {
+        $overallArchiveFile = "platform-tools_r$overallVersion-win.zip"
+    }
 
     $kind = 'CheckFailed'
     if ($null -ne $overallVersion) {
@@ -1143,10 +1195,12 @@ function Get-AdbUpdateDecision {
     }
 
     return [PSCustomObject]@{
-        Kind           = $kind
-        LocalVersion   = $LocalVersion
-        StableVersion  = $stableVersion
-        OverallVersion = $overallVersion
+        Kind               = $kind
+        LocalVersion       = $LocalVersion
+        StableVersion      = $stableVersion
+        OverallVersion     = $overallVersion
+        StableArchiveFile  = $stableArchiveFile
+        OverallArchiveFile = $overallArchiveFile
     }
 }
 
@@ -1155,6 +1209,38 @@ function Open-AdbDownloadPage {
     param()
 
     try { Start-Process "https://developer.android.com/tools/releases/platform-tools" | Out-Null } catch { Write-Debug $_ }
+}
+
+# Install a chosen Platform Tools archive in-app via Install-PlatformToolsPackage
+# (the same validated downloader used by first-run bootstrap). The browser is
+# only offered as a fallback if the automatic installation fails.
+function Install-AdbUpdate {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$ArchiveFile,
+
+        [Parameter(Mandatory = $true)]
+        [System.Version]$TargetVersion,
+
+        [string]$ChannelLabel = "stable"
+    )
+
+    Write-AppLog "Downloading Android Platform Tools $TargetVersion ($ChannelLabel) and installing..."
+    try {
+        $downloadUrl = "https://dl.google.com/android/repository/$ArchiveFile"
+        $installed = Install-PlatformToolsPackage -DownloadUrl $downloadUrl
+        if (-not $installed) { throw "Android Platform Tools installation did not complete." }
+
+        $newVersion = Get-LocalAdbVersion
+        Write-AppLog "Android Platform Tools updated successfully (version $newVersion)."
+        [void][System.Windows.Forms.MessageBox]::Show("Android Platform Tools version $newVersion installed successfully.`n`nNo restart is required. Wireless devices may need to reconnect; Automatic connection mode will rediscover them.", "ADB Updated", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    } catch {
+        Write-AppLog "ADB update failed: $($_.Exception.Message)"
+        $fallbackChoice = [System.Windows.Forms.MessageBox]::Show("Automatic installation of Android Platform Tools $TargetVersion failed:`n$($_.Exception.Message)`n`nOpen the official download page instead?", "ADB Update Failed", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Error)
+        if ($fallbackChoice -eq [System.Windows.Forms.DialogResult]::Yes) { Open-AdbDownloadPage }
+    }
 }
 
 # Start a background ADB update check. Returns $false when nothing was started
@@ -1237,13 +1323,17 @@ function Complete-AdbUpdateCheck {
     switch ($decision.Kind) {
         'StableUpdate' {
             Write-AppLog "New stable Android Platform Tools version available: $($decision.StableVersion) (installed: $localVersion)."
-            $updateChoice = [System.Windows.Forms.MessageBox]::Show("A new stable Android Platform Tools version is available.`n`nLatest stable version: $($decision.StableVersion)`nYour version:            $localVersion`n`nOpen the official download page to update?", "ADB Update Available", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
-            if ($updateChoice -eq [System.Windows.Forms.DialogResult]::Yes) { Open-AdbDownloadPage }
+            $updateChoice = [System.Windows.Forms.MessageBox]::Show("A new stable Android Platform Tools version is available.`n`nLatest stable version: $($decision.StableVersion)`nYour version:            $localVersion`n`nDownload and install it now?", "ADB Update Available", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
+            if ($updateChoice -eq [System.Windows.Forms.DialogResult]::Yes) {
+                Install-AdbUpdate -ArchiveFile $decision.StableArchiveFile -TargetVersion $decision.StableVersion -ChannelLabel "stable"
+            }
         }
         'CanaryUpdate' {
             Write-AppLog "Android Platform Tools is up to date on the stable channel (version $localVersion; latest stable $($decision.StableVersion)). A newer canary version $($decision.OverallVersion) is available."
-            $updateChoice = [System.Windows.Forms.MessageBox]::Show("A newer canary (pre-release) Android Platform Tools version is available.`n`nCanary version:       $($decision.OverallVersion)`nLatest stable version: $($decision.StableVersion)`nYour version:            $localVersion`n`nOpen the official download page to get the canary build?", "ADB Canary Available", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
-            if ($updateChoice -eq [System.Windows.Forms.DialogResult]::Yes) { Open-AdbDownloadPage }
+            $updateChoice = [System.Windows.Forms.MessageBox]::Show("A newer canary (pre-release) Android Platform Tools version is available.`n`nCanary version:       $($decision.OverallVersion)`nLatest stable version: $($decision.StableVersion)`nYour version:            $localVersion`n`nDownload and install the canary build now?", "ADB Canary Available", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
+            if ($updateChoice -eq [System.Windows.Forms.DialogResult]::Yes) {
+                Install-AdbUpdate -ArchiveFile $decision.OverallArchiveFile -TargetVersion $decision.OverallVersion -ChannelLabel "canary"
+            }
         }
         'CheckFailed' {
             Write-AppLog "ADB update check failed: could not reach Google's repository (retry via Settings > Check for ADB Updates)."
