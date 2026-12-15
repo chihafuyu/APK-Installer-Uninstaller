@@ -966,7 +966,8 @@ function Get-PackageProcessId {
 # ADB update check (Settings menu + throttled automatic check at startup)
 # The lookup itself is a self-contained scriptblock so it can run unchanged in a
 # background runspace: the UI never freezes waiting for Google's repository XML
-# (~390 KB), and a popup is shown only when a newer stable version exists.
+# (~390 KB). Stable (channel-0) and overall (incl. canary) versions are reported
+# separately as "stable|overall" so pre-release builds are labelled as such.
 # =======================================================================================
 $script:AdbUpdateCheckInFlight = $null
 $script:AdbUpdateCheckTimer = $null
@@ -984,13 +985,15 @@ $script:AdbLatestVersionScriptBlock = {
         $response = Invoke-WebRequest -Uri "https://dl.google.com/android/repository/repository2-1.xml" -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
         [xml]$repository = $response.Content
 
-        $latestVersion = $null
+        $stableVersion = $null
+        $overallVersion = $null
         $platformPackages = $repository.SelectNodes("//*[local-name()='remotePackage' and @path='platform-tools']")
         foreach ($package in $platformPackages) {
             $channelNode = $package.SelectSingleNode("./*[local-name()='channelRef']")
             $channelRef = if ($null -ne $channelNode) { $channelNode.GetAttribute("ref") } else { "" }
-            # channel-0 is the stable channel; anything else is beta/dev/canary.
-            if (-not [string]::IsNullOrWhiteSpace($channelRef) -and $channelRef -ne "channel-0") { continue }
+            # channel-0 is the stable channel; anything else is beta/dev/canary
+            # (e.g. platform-tools r37.0.4 canary while stable is still r37.0.3).
+            $isStablePackage = ([string]::IsNullOrWhiteSpace($channelRef) -or $channelRef -eq "channel-0")
 
             $candidate = $null
             foreach ($urlNode in $package.SelectNodes(".//*[local-name()='url']")) {
@@ -1009,13 +1012,16 @@ $script:AdbLatestVersionScriptBlock = {
                 }
             }
 
-            if ($null -ne $candidate -and ($null -eq $latestVersion -or $candidate -gt $latestVersion)) {
-                $latestVersion = $candidate
+            if ($null -ne $candidate) {
+                if ($null -eq $overallVersion -or $candidate -gt $overallVersion) { $overallVersion = $candidate }
+                if ($isStablePackage -and ($null -eq $stableVersion -or $candidate -gt $stableVersion)) { $stableVersion = $candidate }
             }
         }
 
-        if ($null -eq $latestVersion) { return $null }
-        return $latestVersion.ToString()
+        if ($null -eq $stableVersion -and $null -eq $overallVersion) { return $null }
+        $stableText = if ($null -ne $stableVersion) { $stableVersion.ToString() } else { "" }
+        $overallText = if ($null -ne $overallVersion) { $overallVersion.ToString() } else { "" }
+        return "$stableText|$overallText"
     } catch {
         return $null
     }
@@ -1096,6 +1102,61 @@ function Save-AdbUpdateCheckState {
     }
 }
 
+# Classify an update-check result against the installed version. $LatestText is
+# the background scriptblock output ("stable|overall", either side may be empty);
+# a bare version string is also accepted and treated as both stable and overall.
+function Get-AdbUpdateDecision {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Version]$LocalVersion,
+
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$LatestText
+    )
+
+    $stableVersion = $null
+    $overallVersion = $null
+    if (-not [string]::IsNullOrWhiteSpace($LatestText)) {
+        $parts = $LatestText.Trim() -split '\|'
+        if ($parts.Count -ge 1 -and -not [string]::IsNullOrWhiteSpace($parts[0])) {
+            [void][version]::TryParse($parts[0].Trim(), [ref]$stableVersion)
+        }
+        if ($parts.Count -ge 2 -and -not [string]::IsNullOrWhiteSpace($parts[1])) {
+            [void][version]::TryParse($parts[1].Trim(), [ref]$overallVersion)
+        }
+    }
+    $stableWasReported = ($null -ne $stableVersion)
+    if ($null -eq $overallVersion) { $overallVersion = $stableVersion }
+    if ($null -eq $stableVersion) { $stableVersion = $overallVersion }
+
+    $kind = 'CheckFailed'
+    if ($null -ne $overallVersion) {
+        if ($stableWasReported -and $stableVersion -gt $LocalVersion) {
+            $kind = 'StableUpdate'
+        } elseif ($overallVersion -gt $LocalVersion) {
+            $kind = 'CanaryUpdate'
+        } else {
+            $kind = 'UpToDate'
+        }
+    }
+
+    return [PSCustomObject]@{
+        Kind           = $kind
+        LocalVersion   = $LocalVersion
+        StableVersion  = $stableVersion
+        OverallVersion = $overallVersion
+    }
+}
+
+function Open-AdbDownloadPage {
+    [CmdletBinding()]
+    param()
+
+    try { Start-Process "https://developer.android.com/tools/releases/platform-tools" | Out-Null } catch { Write-Debug $_ }
+}
+
 # Start a background ADB update check. Returns $false when nothing was started
 # (already running, local version unknown, or -WhatIf). Manual requests upgrade an
 # in-flight automatic check so the user still gets feedback when it completes.
@@ -1111,6 +1172,7 @@ function Start-AdbUpdateCheck {
 
     $localVersion = Get-LocalAdbVersion
     if ($null -eq $localVersion) {
+        Write-AppLog "ADB update check failed: could not determine the installed ADB version."
         if ($IsManual) {
             [void][System.Windows.Forms.MessageBox]::Show("Could not determine the installed ADB version. Please make sure adb.exe is available and try again.", "ADB Update Check", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
         }
@@ -1126,6 +1188,7 @@ function Start-AdbUpdateCheck {
     } catch {
         Write-Debug $_
         $runspacePowerShell.Dispose()
+        Write-AppLog "ADB update check failed to start: $($_.Exception.Message)"
         if ($IsManual) {
             [void][System.Windows.Forms.MessageBox]::Show("Failed to start the update check: $($_.Exception.Message)", "ADB Update Check", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
         }
@@ -1166,30 +1229,34 @@ function Complete-AdbUpdateCheck {
 
     Save-AdbUpdateCheckState -StatePath $script:AdbUpdateStatePath -LatestVersion $latestText
 
-    $latestVersion = $null
-    if (-not [string]::IsNullOrWhiteSpace($latestText)) {
-        [void][version]::TryParse($latestText.Trim(), [ref]$latestVersion)
-    }
+    $decision = Get-AdbUpdateDecision -LocalVersion $localVersion -LatestText $latestText
 
-    if ($null -eq $latestVersion) {
-        if ($isManual) {
-            [void][System.Windows.Forms.MessageBox]::Show("Could not check for updates right now. Please check your internet connection and try again.", "ADB Update Check", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
-        } else {
-            Write-AppLog "ADB update check could not reach Google's repository (retry via Settings > Check for ADB Updates)."
+    # Every outcome writes a closing line to the log first, so the status never
+    # stays stuck on "Checking for Android Platform Tools updates..." — the
+    # popup (when shown) is only additional feedback.
+    switch ($decision.Kind) {
+        'StableUpdate' {
+            Write-AppLog "New stable Android Platform Tools version available: $($decision.StableVersion) (installed: $localVersion)."
+            $updateChoice = [System.Windows.Forms.MessageBox]::Show("A new stable Android Platform Tools version is available.`n`nLatest stable version: $($decision.StableVersion)`nYour version:            $localVersion`n`nOpen the official download page to update?", "ADB Update Available", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
+            if ($updateChoice -eq [System.Windows.Forms.DialogResult]::Yes) { Open-AdbDownloadPage }
         }
-        return
-    }
-
-    if ($latestVersion -gt $localVersion) {
-        Write-AppLog "New Android Platform Tools version available: $latestVersion (installed: $localVersion)."
-        $updateChoice = [System.Windows.Forms.MessageBox]::Show("A new Android Platform Tools version is available.`n`nLatest version: $latestVersion`nYour version:      $localVersion`n`nOpen the official download page to update?", "ADB Update Available", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
-        if ($updateChoice -eq [System.Windows.Forms.DialogResult]::Yes) {
-            try { Start-Process "https://developer.android.com/tools/releases/platform-tools" | Out-Null } catch { Write-Debug $_ }
+        'CanaryUpdate' {
+            Write-AppLog "Android Platform Tools is up to date on the stable channel (version $localVersion; latest stable $($decision.StableVersion)). A newer canary version $($decision.OverallVersion) is available."
+            $updateChoice = [System.Windows.Forms.MessageBox]::Show("A newer canary (pre-release) Android Platform Tools version is available.`n`nCanary version:       $($decision.OverallVersion)`nLatest stable version: $($decision.StableVersion)`nYour version:            $localVersion`n`nOpen the official download page to get the canary build?", "ADB Canary Available", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
+            if ($updateChoice -eq [System.Windows.Forms.DialogResult]::Yes) { Open-AdbDownloadPage }
         }
-    } elseif ($isManual) {
-        [void][System.Windows.Forms.MessageBox]::Show("You are using the latest Android Platform Tools version.`n`nVersion: $localVersion", "ADB Up to Date", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
-    } else {
-        Write-AppLog "ADB is up to date (version $localVersion)."
+        'CheckFailed' {
+            Write-AppLog "ADB update check failed: could not reach Google's repository (retry via Settings > Check for ADB Updates)."
+            if ($isManual) {
+                [void][System.Windows.Forms.MessageBox]::Show("Could not check for updates right now. Please check your internet connection and try again.", "ADB Update Check", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            }
+        }
+        default {
+            Write-AppLog "Android Platform Tools is already up to date (version $localVersion; latest stable $($decision.StableVersion))."
+            if ($isManual) {
+                [void][System.Windows.Forms.MessageBox]::Show("Android Platform Tools is already up to date.`n`nLatest stable version: $($decision.StableVersion)`nYour version:            $localVersion", "ADB Up to Date", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            }
+        }
     }
 }
 
